@@ -24,6 +24,16 @@ The earlier helpers start with `_lah_` or `_LAH_`. The OpenCode additions are `_
 - `_lah_fill_missing_clip_fields` and `_lah_fill_missing_clip_structure` fill incomplete LLM clip rows from an alias, the previous clip, or the clip's own prompt instead of failing the plan. `MAESTRO_STRICT_CLIP_FIELDS=1` disables those fillers.
 - Text-only plans with no reference assets repeat the character's full wardrobe in every `video_prompt` and prefer `continuous` continuity unless place, time, or subject actually changes. No switch. MiniMax H3 is left to its own direct-reference rules. This is separate from the character-rules block below, which every planner shares.
 
+### H3 music-narrative order (`app/services/director/music_narrative.py`)
+
+H3 planning extracts ordered story milestones from the brief, assigns each one to a clip, and rejects a clip that performs a later milestone too early. A brief about a woman walking barefoot through a Nordic landscape was split into three milestones: the real walk, a repeat whose actor was parsed as the scenery word "tundra", and a bare "walking" with no actor. The bare one landed on the last clip, so an early `ending_beat` of "walking away" aborted planning at clip 1. Read on each call.
+
+- While the contract is built, a later milestone is dropped when it only repeats an earlier walk, run, jump, leap, swim, sing, or dance. A repeat means the later phrase is contained in the earlier one, or it is a bare motion word such as "walking" or "walks barefoot" with no place or object of its own. A milestone with no actor and at most two meaningful words is dropped. A scenery noun such as "tundra" is not kept as the actor. Boarding, flight, combat, and other non-locomotion milestones are left as they were. `MAESTRO_STRICT_NARRATIVE=1` keeps the upstream milestone list.
+- The future-order check skips those weak milestones. The same generic ongoing actions do not hard-fail when an earlier clip shows that motion, including when the only match is in `ending_beat`. Climbing, boarding, flight, attack, and the other story actions still hard-fail. The clip that is actually assigned a walk must still show it. `MAESTRO_STRICT_NARRATIVE=1` restores the upstream hard fail for every milestone.
+- `MAESTRO_NARRATIVE_STORY_ORDER=0` skips the future-order hard fail entirely, including when strict mode is on. Assigned-action checks and the boarding-state checks still run.
+
+The saved planning checkpoint stores a copy of the contract, but a Retry does not read that copy. Planning builds the contract again from the brief. A cached story arc is reused only when its event ids still match the rebuilt contract; otherwise the arc is planned again. A fresh run is not required for this filter to apply.
+
 ### No-reference wardrobe (`app/services/director/policies.py`)
 
 - `build_character_rules_block` used the reference-image character guide even when no photo existed. That guide tells the model not to name garments, so each independent shot invented new clothes. With no reference image, and when the H3 name-preserving rules are not in use, the block now requires one canonical head-to-toe wardrobe copied verbatim into every prompt. Supplied character descriptions are labeled canonical wardrobe text instead of reference-photo text. No switch. This path is separate from the reference-image switch below.
@@ -66,6 +76,7 @@ Then:
 ```bash
 python -m py_compile app/services/llm_service.py \
   app/services/director/planners/music_video.py \
+  app/services/director/music_narrative.py \
   app/services/director/lyrics_context.py \
   app/services/director/policies.py \
   app/services/director_pipeline.py

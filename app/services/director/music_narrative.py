@@ -7,6 +7,7 @@ style, and static identity descriptions do not become story milestones.
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Any
 
@@ -1247,6 +1248,157 @@ def _dedupe(values: list[str]) -> list[str]:
     return result
 
 
+# _lah_ local fix: H3 briefs were turning one ongoing walk into several
+# milestones, including a scenery noun parsed as the actor and a bare
+# "walking" with nobody attached. Those later failed the future-order check
+# when an early ending beat said "walking away".
+# MAESTRO_STRICT_NARRATIVE=1 keeps the upstream milestone list and the
+# upstream future-order hard fail. Read on each call.
+_LAH_CONTINUOUS_FAMILIES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("walk", re.compile(r"\bwalk(?:s|ed|ing)?\b", re.I)),
+    ("run", re.compile(r"\b(?:run|runs|ran|running)\b", re.I)),
+    ("jump", re.compile(r"\bjump(?:s|ed|ing)?\b", re.I)),
+    ("leap", re.compile(r"\b(?:leap|leaps|leaped|leapt|leaping)\b", re.I)),
+    ("swim", re.compile(r"\b(?:swim|swims|swam|swimming)\b", re.I)),
+    ("dance", re.compile(r"\bdanc(?:e|es|ed|ing)\b", re.I)),
+    ("sing", re.compile(r"\b(?:sing|sings|sang|sung|singing)\b", re.I)),
+)
+_LAH_CONTINUOUS_FAMILY_NAMES = frozenset(name for name, _pattern in _LAH_CONTINUOUS_FAMILIES)
+_LAH_BARE_MOTION_WORDS = frozenset({
+    "again", "ahead", "alone", "along", "away", "backward", "barefoot",
+    "continuously", "forward", "gently", "onward", "onwards", "quietly",
+    "quickly", "slowly", "softly", "steadily", "still",
+})
+_LAH_SCENERY_HEADS = frozenset({
+    "aurora", "barren", "beach", "blizzard", "canyon", "cliff", "cloud",
+    "clouds", "desert", "field", "fjord", "fog", "forest", "frost",
+    "glacier", "ground", "heath", "hill", "horizon", "ice", "landscape",
+    "marsh", "meadow", "mist", "moor", "mountain", "ocean", "peak", "peaks",
+    "plain", "prairie", "rain", "ridge", "sea", "shore", "shoreline", "sky",
+    "snow", "stone", "storm", "swamp", "terrain", "tundra", "valley",
+    "water", "wilderness", "wind", "woods", "woodland",
+})
+
+
+def _lah_strict_narrative() -> bool:
+    return os.environ.get("MAESTRO_STRICT_NARRATIVE", "0") == "1"
+
+
+def _lah_narrative_story_order() -> bool:
+    """Future-order hard fail. MAESTRO_NARRATIVE_STORY_ORDER=0 skips it."""
+
+    return os.environ.get("MAESTRO_NARRATIVE_STORY_ORDER", "1") != "0"
+
+
+def _lah_continuous_family(text: Any) -> str | None:
+    """Earliest generic locomotion or performance verb in an action clause."""
+
+    best: tuple[int, str] | None = None
+    raw = str(text or "")
+    for family, pattern in _LAH_CONTINUOUS_FAMILIES:
+        match = pattern.search(raw)
+        if match and (best is None or match.start() < best[0]):
+            best = (match.start(), family)
+    return None if best is None else best[1]
+
+
+def _lah_meaningful_words(text: Any) -> list[str]:
+    return [
+        word for word in _normal_text(text).split()
+        if word not in _DETERMINERS and word not in _ENTITY_STOP_WORDS
+    ]
+
+
+def _lah_weak_milestone(event: dict[str, Any]) -> bool:
+    """No actor and at most two meaningful words is not a story milestone."""
+
+    if _aliases(event, "actor_aliases"):
+        return False
+    return len(_lah_meaningful_words(event.get("text"))) <= 2
+
+
+def _lah_aliases_are_scenery(aliases: list[str]) -> bool:
+    heads = [words[-1] for alias in aliases if (words := _normal_text(alias).split())]
+    return bool(heads) and all(head in _LAH_SCENERY_HEADS for head in heads)
+
+
+def _lah_phrase_contained(later: Any, earlier: Any) -> bool:
+    later_words = _normal_text(later).split()
+    earlier_words = _normal_text(earlier).split()
+    if not later_words or len(later_words) > len(earlier_words):
+        return False
+    width = len(later_words)
+    return any(
+        earlier_words[index:index + width] == later_words
+        for index in range(len(earlier_words) - width + 1)
+    )
+
+
+def _lah_is_bare_continuous(text: Any, family: str) -> bool:
+    """A gerund or short motion phrase with no object or place of its own."""
+
+    pattern = next(
+        (compiled for name, compiled in _LAH_CONTINUOUS_FAMILIES if name == family),
+        None,
+    )
+    if pattern is None:
+        return False
+    extras = [
+        word for word in _lah_meaningful_words(text)
+        if word not in _LAH_BARE_MOTION_WORDS and pattern.fullmatch(word) is None
+    ]
+    return not extras
+
+
+def _lah_action_subsumed_by(later: dict[str, Any], earlier: dict[str, Any]) -> bool:
+    """True when a later action only repeats an earlier locomotion milestone."""
+
+    if str(earlier.get("kind") or "").casefold() != "action":
+        return False
+    later_family = _lah_continuous_family(later.get("text"))
+    earlier_family = _lah_continuous_family(earlier.get("text"))
+    if not later_family or later_family != earlier_family:
+        return False
+    if _lah_phrase_contained(later.get("text"), earlier.get("text")):
+        return True
+    return _lah_is_bare_continuous(later.get("text"), later_family)
+
+
+def _lah_prune_subsumed_milestones(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop scenery-only actors, actorless scraps, and repeated locomotion."""
+
+    kept: list[dict[str, Any]] = []
+    for event in events:
+        if str(event.get("kind") or "").casefold() != "action":
+            kept.append(event)
+            continue
+        cleaned = dict(event)
+        aliases = cleaned.get("actor_aliases")
+        if isinstance(aliases, list) and _lah_aliases_are_scenery([str(alias) for alias in aliases]):
+            cleaned.pop("actor_aliases", None)
+        if _lah_weak_milestone(cleaned):
+            continue
+        if any(_lah_action_subsumed_by(cleaned, prior) for prior in kept):
+            continue
+        kept.append(cleaned)
+    for index, event in enumerate(kept, start=1):
+        event["event_id"] = f"M{index}"
+    return kept
+
+
+def _lah_skip_future_narrative_event(event: dict[str, Any]) -> bool:
+    """Weak scraps and ongoing locomotion are not future-order hard failures.
+
+    Ending-beat wording such as "walking away" is included in that check, so
+    these events are skipped before either the prompt or the ending beat is
+    searched.
+    """
+
+    if _lah_weak_milestone(event):
+        return True
+    return _lah_continuous_family(event.get("text")) in _LAH_CONTINUOUS_FAMILY_NAMES
+
+
 def build_music_narrative_contract(
     source: Any,
     *,
@@ -1367,6 +1519,11 @@ def build_music_narrative_contract(
             if target_aliases:
                 event["target_aliases"] = _dedupe(target_aliases)
             events.append(event)
+
+    # _lah_ local fix: drop repeated locomotion and actorless scraps.
+    # MAESTRO_STRICT_NARRATIVE=1 keeps every upstream milestone.
+    if not _lah_strict_narrative():
+        events = _lah_prune_subsumed_milestones(events)
 
     return {"revision": _REVISION, "source": original, "events": events}
 
@@ -2348,23 +2505,30 @@ def music_narrative_row_issue(
     # already be performed in this clip's actual visual prompt or ending beat.
     # H3 later appends ending_beat to the visual prompt, so check it here too;
     # keep assigned-action coverage below tied to video_prompt itself.
-    future_prompt = prompt
-    ending_beat = row.get("ending_beat")
-    if isinstance(ending_beat, str) and ending_beat.strip():
-        future_prompt = f"{prompt}\n{ending_beat}"
-    for event in events:
-        event_id = str(event.get("event_id") or "")
-        assigned_index = assignments.get(event_id)
-        row_event = _event_with_row_actor_identity(row, event)
-        if (
-            assigned_index is not None
-            and index < assigned_index
-            and _event_coverage_positions(future_prompt, row_event)
-        ):
-            return (
-                f"clip {index + 1} performs future music narrative event {event_id} "
-                f"before its assigned clip {assigned_index + 1}"
-            )
+    # _lah_ local fix: MAESTRO_NARRATIVE_STORY_ORDER=0 skips this hard fail.
+    # Weak scraps and generic locomotion (walk, run, sing, dance, ...) do not
+    # hard-fail from the prompt or from ending_beat. MAESTRO_STRICT_NARRATIVE=1
+    # restores the upstream check for every event.
+    if _lah_narrative_story_order():
+        future_prompt = prompt
+        ending_beat = row.get("ending_beat")
+        if isinstance(ending_beat, str) and ending_beat.strip():
+            future_prompt = f"{prompt}\n{ending_beat}"
+        for event in events:
+            if not _lah_strict_narrative() and _lah_skip_future_narrative_event(event):
+                continue
+            event_id = str(event.get("event_id") or "")
+            assigned_index = assignments.get(event_id)
+            row_event = _event_with_row_actor_identity(row, event)
+            if (
+                assigned_index is not None
+                and index < assigned_index
+                and _event_coverage_positions(future_prompt, row_event)
+            ):
+                return (
+                    f"clip {index + 1} performs future music narrative event {event_id} "
+                    f"before its assigned clip {assigned_index + 1}"
+                )
 
     # A future independent cut cannot begin from a physical result that has
     # not yet been assigned. On the boarding clip, the same relation is allowed
