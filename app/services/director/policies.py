@@ -6,6 +6,7 @@ here as structured data + helper functions that renderers and validators consume
 """
 
 from __future__ import annotations
+import os
 import re
 from dataclasses import dataclass
 from typing import Optional
@@ -303,6 +304,45 @@ def compress_prompt_text(text: str) -> tuple[str, int]:
 
 # ── System Prompt Builders (compact rule blocks for LLM) ─────────────
 
+def _lah_canonical_wardrobe_enabled() -> bool:
+    """Repeat one head-to-toe look in every prompt.
+
+    ``MAESTRO_CANONICAL_WARDROBE=0`` restores the upstream reference-image
+    guide, which tells the model not to name garments.
+    """
+
+    return os.environ.get("MAESTRO_CANONICAL_WARDROBE", "1") != "0"
+
+
+_LAH_REFERENCE_CANONICAL_RULES = (
+    "CHARACTER RULES (REFERENCE IMAGE):\n"
+    "- NEVER use character names in image_prompt, video_prompt, "
+    "keyframe_prompts, window_prompts, or subjects_on_screen "
+    "visual_description. Names are allowed only inside quoted dialogue.\n"
+    "- The reference image supplies IDENTITY: face, build, age, and gender. "
+    "Keep the screenplay's age and role descriptor exactly (teen boy, "
+    "elderly woman, young girl) and anchor the person as "
+    "\"[descriptor] from the reference image\". Do not turn a teen into an adult "
+    "or a girl into a woman.\n"
+    "- Later video shots do not see that reference. Models such as LTX 2.5 "
+    "use it for the first character image and then follow the text alone. "
+    "Define ONE canonical head-to-toe appearance per character and copy that "
+    "exact wording into every video_prompt, keyframe_prompt, window_prompt, "
+    "and image_prompt where the character appears. Do not paraphrase, "
+    "shorten, or replace it with a color-only label such as \"the woman in red\". "
+    "An image-edit guide may still forbid garment names inside an image_prompt "
+    "that directly edits the reference; the video_prompt must repeat the "
+    "canonical wording anyway.\n"
+    "- The canonical wording names hair, clothing (garment types, colors, "
+    "materials, layers, visible footwear), accessories, and distinctive "
+    "features such as implants. Take it from the reference when the story "
+    "does not change the look.\n"
+    "- If the story genuinely changes the outfit or a feature, write the new "
+    "head-to-toe wording in full, then reuse that new wording in every later "
+    "shot. A color hint is not a wardrobe."
+)
+
+
 def build_character_rules_block(
     has_reference: bool,
     characters: Optional[list[CharacterProfile]] = None,
@@ -319,14 +359,62 @@ def build_character_rules_block(
             "collapse a named identity to a generic man, woman, or character.\n"
             "- Do not invent names that the user or screenplay did not supply."
         )
-    else:
+    elif has_reference and not _lah_canonical_wardrobe_enabled():
         from .guide_loader import load_guide
         base = load_guide("character_identification_rules.md")
         if not base:
             base = "CHARACTER RULES:\n- Describe characters by appearance, not names."
+    elif has_reference:
+        # The reference-image guide forbids naming garments because it assumes
+        # every later shot still sees the photo. Video models such as LTX 2.5
+        # only use that photo for the first character image, so the omitted
+        # hair, clothes, and implants are invented again on the next cut.
+        base = _LAH_REFERENCE_CANONICAL_RULES
+    else:
+        # No reference image exists, so the reference-image guidance (which
+        # bans naming garments because "the reference already shows them")
+        # would strip every wardrobe description.  Without a visual anchor the
+        # video model re-invents clothing on every independently generated
+        # shot, so require one canonical wardrobe repeated verbatim instead.
+        base = (
+            "CHARACTER RULES (NO REFERENCE IMAGE):\n"
+            "- NEVER use character names in image_prompt, video_prompt, "
+            "keyframe_prompts, window_prompts, or subjects_on_screen "
+            "visual_description. Names are allowed only inside quoted dialogue.\n"
+            "- No reference image exists in this workflow. The image/video "
+            "model has no visual memory between shots, so every prompt must "
+            "restate the character's concrete appearance.\n"
+            "- Define ONE canonical head-to-toe wardrobe per character "
+            "(garment types, colors, materials, layers, accessories, visible "
+            "footwear) and copy that exact wording into every prompt where the "
+            "character appears. Do not paraphrase, shorten, or vary it.\n"
+            "- If the outfit genuinely changes, show the change visibly and "
+            "then reuse the new wardrobe wording in every later shot.\n"
+            "- Keep age, gender, body type, hair, face, and distinguishing "
+            "features identical in every shot."
+        )
 
     lines = [base]
-    if has_reference:
+    canonical_reference = (
+        has_reference
+        and not preserve_names
+        and _lah_canonical_wardrobe_enabled()
+    )
+    if canonical_reference:
+        lines.append(
+            "- The reference photo supplies IDENTITY (face, build, age, gender). "
+            "It does not stand in for the canonical head-to-toe wording. Every "
+            "later prompt repeats that wording because the video model will not "
+            "see the photo again."
+        )
+        lines.append(
+            "- A real story change, such as armor or a removed jacket, is written "
+            "as a new full head-to-toe description. That new wording is then "
+            "copied verbatim. Do not keep describing the reference outfit after "
+            "the story has changed it, and do not invent a new outfit when it "
+            "has not."
+        )
+    elif has_reference:
         # IMPORTANT: this rule split is the fix for the "user uploads
         # selfie tagged 'man in black', screenplay turns him into a
         # knight, future shot prompts keep saying 'man in black' and
@@ -367,7 +455,15 @@ def build_character_rules_block(
                 # image models need visible descriptions, not bare names.
                 lines.append(f"  * {c.id}: {desc}")
         lines.append(
-            "- The descriptions above are REFERENCE-PHOTO descriptions. "
+            "- The descriptions above are CANONICAL identity and wardrobe "
+            "references. Repeat their hair, clothing, accessories, and "
+            "distinctive features verbatim in every shot. The reference photo "
+            "is for identity, not a substitute for that wording."
+            if canonical_reference
+            else "- The descriptions above are CANONICAL identity and wardrobe "
+            "references. Repeat their wardrobe wording verbatim in every shot."
+            if not has_reference
+            else "- The descriptions above are REFERENCE-PHOTO descriptions. "
             "If the screenplay transforms a character (e.g. into a knight, "
             "wizard, vampire, queen), describe them as transformed in shot "
             "prompts. The reference photo is for IDENTITY only."

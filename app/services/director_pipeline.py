@@ -16,6 +16,7 @@ import re
 import time
 import json
 import uuid
+import hashlib
 import math
 import shutil
 import subprocess
@@ -113,6 +114,29 @@ _CANCELLED_ARTIFACT_FIELDS = {
     "_clip_video_files",
     "_clip_timings",
 }
+
+
+def _director_stable_seed(pid: str, params: Optional[dict] = None) -> int:
+    """Return a deterministic generation seed for a Director pipeline.
+
+    A literal ``-1`` makes every shot sample fresh noise, which lets wardrobe,
+    hair, and props drift between independently generated cuts. Prefer an
+    explicit user seed, otherwise derive one from the pipeline id so every shot
+    in the same run shares a reproducible noise base.
+
+    ``MAESTRO_STABLE_SEED=0`` restores the old literal ``-1`` for every call.
+    """
+    if os.environ.get("MAESTRO_STABLE_SEED", "1") == "0":
+        return -1
+    raw = (params or {}).get("seed")
+    try:
+        value = int(raw)
+        if value >= 0:
+            return value
+    except (TypeError, ValueError):
+        pass
+    digest = hashlib.sha1(str(pid or "").encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], "big") & 0x7FFFFFFF
 
 
 class PipelineBusyError(RuntimeError):
@@ -2455,7 +2479,7 @@ def _rerun_clip_image_impl(out_dir: str, pid: str, clip_index: int, prompt_overr
         # later clip rerun.
         "video_prompt_type": _director_image_prompt_type(image_model, all_refs),
         "resolution": image_params.get("resolution", "1280x720"),
-        "seed": -1,
+        "seed": _director_stable_seed(pid),
         "settings_version": 2.52,
         "generation_mode": "image",
         "repeat_generation": 1,
@@ -3140,7 +3164,7 @@ def _rerun_clip_video_impl(out_dir: str, pid: str, clip_index: int, prompt_overr
         # rolling-window length. _submit_and_wait returns the final cumulative
         # output, so a multi-window rerun still records the complete clip.
         "sliding_window_size": rerun_window_frames,
-        "seed": -1,
+        "seed": _director_stable_seed(pid),
         "settings_version": 2.52,
         "generation_mode": "video",
         "repeat_generation": 1,
@@ -7116,7 +7140,7 @@ def _run_image_generation(pid: str, params: dict, clip_plans: list[dict], out_di
             "guidance_scale": guidance,
             "video_prompt_type": _director_image_prompt_type(image_model, all_refs),
             "resolution": resolution,
-            "seed": -1,
+            "seed": _director_stable_seed(pid, params),
             "settings_version": 2.52,
             "generation_mode": "image",
             "repeat_generation": 1,
@@ -8083,7 +8107,7 @@ def _run_video_generation(pid: str, params: dict, clip_plans: list[dict],
             "resolution": resolution,
             "video_length": total_frames,
             "sliding_window_size": sliding_window_frames,
-            "seed": -1,
+            "seed": _director_stable_seed(pid, params),
             "settings_version": 2.52,
             "generation_mode": "video",
             "repeat_generation": 1,
@@ -8250,7 +8274,7 @@ def _run_video_generation(pid: str, params: dict, clip_plans: list[dict],
             "per_clip_frames": per_clip_frames,
             "per_clip_prompt_modes": per_clip_prompt_modes,
             "multi_clip_audio_start_sec": audio_start_sec,
-            "seed": -1,
+            "seed": _director_stable_seed(pid, params),
             "settings_version": 2.52,
             "generation_mode": "video",
             "repeat_generation": 1,
