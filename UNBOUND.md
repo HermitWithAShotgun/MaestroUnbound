@@ -2,13 +2,13 @@
 
 Private fork of [Blizaine/Maestro](https://github.com/Blizaine/Maestro) for HermitWithAShotgun. Maestro is a Pinokio app based on WanGP. This fork keeps upstream's license and attribution intact, including `LICENSE` and `app/LICENSE.txt` (WanGP Non-Commercial Evaluation License 1.1). Modifications here are non-commercial.
 
-`main` is an unmodified mirror of upstream `main`, full history included, so future upstream merges stay ordinary merges. Local changes live on a branch and are merged through pull requests. `upstream-dev` is a snapshot of upstream's `dev` branch and is not where local fixes land.
+`main` began as a full-history mirror of upstream `main`, so a later `git merge upstream/main` stays an ordinary merge. Merged pull requests on this repo add the Unbound fixes on top of that history. New local work still lands through a pull request. `upstream-dev` is a snapshot of upstream's `dev` branch and is not where local fixes land.
 
 The owner's Windows install was already on upstream commit `05f5677ff30e8fd4d1ad890be8752ee9ef4f6583` ("Organize repository layout and protect private maintainer notes"), which is current upstream `main`. Its parent is `78a376fa30baeed361c9a4df34182deee0367cd4` ("Refresh README overview, screenshot and update history"). The layout commit does not change the three Python files patched below, so there was no drift to reconcile between the install and current `main`.
 
 ## Local changes
 
-Helper names start with `_lah_` or `_LAH_`. Defaults match the owner's running install. Set a switch to `0` or `1` in the environment before starting Maestro. `MAESTRO_PHYSICAL_LEDGER` is read when the planner module is imported, so changing it needs a fresh process. The others are read on each call.
+The earlier helpers start with `_lah_` or `_LAH_`. The OpenCode additions are `_director_stable_seed` and the no-reference branch in `build_character_rules_block`. Defaults match the owner's running install. Set a switch to `0` or `1` in the environment before starting Maestro. `MAESTRO_PHYSICAL_LEDGER` is read when the planner module is imported, so changing it needs a fresh process. The others are read on each call.
 
 ### Remote LLM / Ollama (`app/services/llm_service.py`)
 
@@ -22,7 +22,15 @@ Helper names start with `_lah_` or `_LAH_`. Defaults match the owner's running i
 - The song-outline token budget is `max(4096, 400 * groups + 2048)` instead of `max(2048, 160 * groups + 1024)`. No switch.
 - A missing or unexpected `image_source` becomes `original` on the first clip and `previous` after that. No switch. This still happens when the field fillers below are disabled.
 - `_lah_fill_missing_clip_fields` and `_lah_fill_missing_clip_structure` fill incomplete LLM clip rows from an alias, the previous clip, or the clip's own prompt instead of failing the plan. `MAESTRO_STRICT_CLIP_FIELDS=1` disables those fillers.
-- Text-only plans with no reference assets repeat the character's full wardrobe in every `video_prompt` and prefer `continuous` continuity unless place, time, or subject actually changes. No switch. MiniMax H3 is left to its own direct-reference rules.
+- Text-only plans with no reference assets repeat the character's full wardrobe in every `video_prompt` and prefer `continuous` continuity unless place, time, or subject actually changes. No switch. MiniMax H3 is left to its own direct-reference rules. This is separate from the character-rules block below, which every planner shares.
+
+### No-reference wardrobe (`app/services/director/policies.py`)
+
+- `build_character_rules_block` used the reference-image character guide even when no photo existed. That guide tells the model not to name garments, so each independent shot invented new clothes. With no reference image, and when the H3 name-preserving rules are not in use, the block now requires one canonical head-to-toe wardrobe copied verbatim into every prompt. A reference photo still uses the upstream guide. Supplied character descriptions are labeled canonical wardrobe text instead of reference-photo text. No switch.
+
+### Stable Director seed (`app/services/director_pipeline.py`)
+
+- Image generation, video generation, and clip image/video reruns call `_director_stable_seed` instead of a literal `-1`. An explicit `params` seed of `0` or greater is kept. Otherwise the seed is a stable hash of the pipeline id, so shots in one run share a noise base and a rerun of that pipeline repeats it. `MAESTRO_STABLE_SEED=0` restores `-1` on every call, including when `params` already contain a seed. Read on each call.
 
 ### Lyric sync and typed lyrics
 
@@ -35,7 +43,7 @@ Helper names start with `_lah_` or `_LAH_`. Defaults match the owner's running i
 
 ## Maintainer: syncing with upstream
 
-Do this from a clone of this private repo. `main` should stay a mirror; put any conflict resolution on a branch if you are not ready to update `main` itself.
+Do this from a clone of this private repo. Merge upstream into `main`. If you are not ready to update `main`, do that merge on a branch first.
 
 ```bash
 git remote add upstream https://github.com/Blizaine/Maestro.git   # once
@@ -46,14 +54,16 @@ git merge upstream/main
 
 Upstream history is already this repo's history, so the merge is a normal fast-forward when nobody has committed on `main`. If a local pull request has been merged into `main`, git will merge and may conflict.
 
-Conflicts in the three patched files usually sit inside the `_lah_` / `_LAH_` blocks or the few call sites next to them (`reasoning_effort`, the remote completion request, `ignore_physical_state_ledger`, the outline prompt, clip-row validation, `lyric_visual_policy`). Keep both sides when upstream changed surrounding code and the local block still applies. Re-read the switches above after a messy merge so a conflict resolution does not drop an env-var check.
+Conflicts usually sit inside the `_lah_` / `_LAH_` blocks, `_director_stable_seed`, the no-reference branch of `build_character_rules_block`, or the few call sites next to them (`reasoning_effort`, the remote completion request, `ignore_physical_state_ledger`, the outline prompt, clip-row validation, `lyric_visual_policy`, the generation `"seed"` fields). Keep both sides when upstream changed surrounding code and the local block still applies. Re-read the switches above after a messy merge so a conflict resolution does not drop an env-var check.
 
 Then:
 
 ```bash
 python -m py_compile app/services/llm_service.py \
   app/services/director/planners/music_video.py \
-  app/services/director/lyrics_context.py
+  app/services/director/lyrics_context.py \
+  app/services/director/policies.py \
+  app/services/director_pipeline.py
 python tests/test_unbound_local_fixes.py
 python tests/test_director_lyrics_context.py
 ```

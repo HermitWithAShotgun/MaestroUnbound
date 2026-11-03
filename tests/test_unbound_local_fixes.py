@@ -13,6 +13,9 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 
 from services.director.lyrics_context import lyric_visual_policy
+from services.director.policies import build_character_rules_block
+from services.director.schema import CharacterProfile
+from services.director_pipeline import _director_stable_seed
 from services.director.planners import music_video
 from services.director.planners.music_video import (
     MusicVideoPlanner,
@@ -325,6 +328,55 @@ class LyricSyncTests(unittest.TestCase):
         disabled = self._outline_prompt(lyric_sync=None, use_lyrics=False)
         self.assertNotIn("sung_lyrics", disabled)
         self.assertNotIn("Purple submarines", disabled)
+
+
+class OpenCodeInstallTests(unittest.TestCase):
+    def test_no_reference_rules_require_a_verbatim_wardrobe(self):
+        rules = build_character_rules_block(False)
+        self.assertIn("CHARACTER RULES (NO REFERENCE IMAGE)", rules)
+        self.assertIn("ONE canonical head-to-toe wardrobe", rules)
+        self.assertNotIn("REFERENCE-PHOTO descriptions", rules)
+
+        named = build_character_rules_block(False, preserve_names=True)
+        self.assertIn("H3 CHARACTER RULES", named)
+        self.assertNotIn("NO REFERENCE IMAGE", named)
+
+        referenced = build_character_rules_block(True)
+        self.assertNotIn("NO REFERENCE IMAGE", referenced)
+
+    def test_character_notes_are_canonical_without_a_reference(self):
+        character = CharacterProfile(
+            id="lead",
+            physical_description="tall singer",
+            wardrobe="black wool coat and scuffed boots",
+        )
+        plain = build_character_rules_block(False, [character])
+        self.assertIn("CANONICAL identity and wardrobe", plain)
+        self.assertIn("black wool coat and scuffed boots", plain)
+        self.assertNotIn("REFERENCE-PHOTO descriptions", plain)
+
+        referenced = build_character_rules_block(True, [character])
+        self.assertIn("REFERENCE-PHOTO descriptions", referenced)
+        self.assertNotIn("CANONICAL identity and wardrobe", referenced)
+
+    def test_stable_seed_is_deterministic_until_disabled(self):
+        import hashlib
+
+        def expected(pid):
+            digest = hashlib.sha1(str(pid).encode("utf-8")).digest()
+            return int.from_bytes(digest[:4], "big") & 0x7FFFFFFF
+
+        with _Env(MAESTRO_STABLE_SEED=None):
+            self.assertEqual(_director_stable_seed("pipe-a"), expected("pipe-a"))
+            self.assertEqual(_director_stable_seed("pipe-a"), _director_stable_seed("pipe-a"))
+            self.assertNotEqual(_director_stable_seed("pipe-a"), _director_stable_seed("pipe-b"))
+            self.assertEqual(_director_stable_seed("pipe-a", {"seed": -1}), expected("pipe-a"))
+            self.assertEqual(_director_stable_seed("pipe-a", {"seed": "nope"}), expected("pipe-a"))
+            self.assertEqual(_director_stable_seed("pipe-a", {"seed": 42}), 42)
+            self.assertEqual(_director_stable_seed("pipe-a", {"seed": 0}), 0)
+        with _Env(MAESTRO_STABLE_SEED="0"):
+            self.assertEqual(_director_stable_seed("pipe-a", {"seed": 42}), -1)
+            self.assertEqual(_director_stable_seed("pipe-a"), -1)
 
 
 if __name__ == "__main__":
