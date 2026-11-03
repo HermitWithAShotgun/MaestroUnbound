@@ -26,7 +26,12 @@ The earlier helpers start with `_lah_` or `_LAH_`. The OpenCode additions are `_
 
 ### No-reference wardrobe (`app/services/director/policies.py`)
 
-- `build_character_rules_block` used the reference-image character guide even when no photo existed. That guide tells the model not to name garments, so each independent shot invented new clothes. With no reference image, and when the H3 name-preserving rules are not in use, the block now requires one canonical head-to-toe wardrobe copied verbatim into every prompt. A reference photo still uses the upstream guide. Supplied character descriptions are labeled canonical wardrobe text instead of reference-photo text. No switch.
+- `build_character_rules_block` used the reference-image character guide even when no photo existed. That guide tells the model not to name garments, so each independent shot invented new clothes. With no reference image, and when the H3 name-preserving rules are not in use, the block now requires one canonical head-to-toe wardrobe copied verbatim into every prompt. Supplied character descriptions are labeled canonical wardrobe text instead of reference-photo text. No switch. This path is separate from the reference-image switch below.
+
+### Canonical wardrobe with a reference (`app/services/director/policies.py`)
+
+- With a reference image, `build_character_rules_block` normally loads `character_identification_rules.md`. That guide bans naming garments because it assumes every later shot still sees the photo. LTX 2.5 uses the reference for the first character image and then follows the text, so hair, clothes, accessories, and implants drift. By default the reference path now keeps the photo for identity (face, build, age, gender) and requires one canonical head-to-toe wording copied into every video prompt where that character appears. A real story costume change is written out in full and then becomes the new wording. H3 name-preserving rules are unchanged. `MAESTRO_CANONICAL_WARDROBE=0` loads the upstream guide again, including its garment ban. Read on each call.
+- Image-edit guides such as `flux_image_edit_pass2.md` still tell the image model not to name garments inside an `image_prompt` that edits the reference. Those guides are left alone. The character block tells the planner that the video prompt must repeat the canonical wording anyway.
 
 ### Stable Director seed (`app/services/director_pipeline.py`)
 

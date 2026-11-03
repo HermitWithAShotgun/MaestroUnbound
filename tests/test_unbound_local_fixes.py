@@ -355,9 +355,42 @@ class OpenCodeInstallTests(unittest.TestCase):
         self.assertIn("black wool coat and scuffed boots", plain)
         self.assertNotIn("REFERENCE-PHOTO descriptions", plain)
 
-        referenced = build_character_rules_block(True, [character])
+        with _Env(MAESTRO_CANONICAL_WARDROBE="0"):
+            referenced = build_character_rules_block(True, [character])
         self.assertIn("REFERENCE-PHOTO descriptions", referenced)
         self.assertNotIn("CANONICAL identity and wardrobe", referenced)
+
+    def test_reference_path_repeats_a_canonical_look_until_disabled(self):
+        with _Env(MAESTRO_CANONICAL_WARDROBE=None):
+            rules = build_character_rules_block(True)
+        self.assertIn("CHARACTER RULES (REFERENCE IMAGE)", rules)
+        self.assertIn("distinctive features such as implants", rules)
+        self.assertIn("from the reference image", rules)
+        self.assertIn("video_prompt must repeat the canonical wording", rules)
+        self.assertNotIn("NEVER NAME GARMENTS", rules)
+        self.assertNotIn("man in black t-shirt", rules)
+
+        character = CharacterProfile(
+            id="lead",
+            physical_description="silver hair and a visible cranial implant",
+            wardrobe="black wool coat and scuffed boots",
+        )
+        with _Env(MAESTRO_CANONICAL_WARDROBE=None):
+            described = build_character_rules_block(True, [character])
+        self.assertIn("CANONICAL identity and wardrobe", described)
+        self.assertIn("visible cranial implant", described)
+        self.assertNotIn("REFERENCE-PHOTO descriptions", described)
+
+        named = build_character_rules_block(True, preserve_names=True)
+        self.assertIn("H3 CHARACTER RULES", named)
+        self.assertNotIn("REFERENCE IMAGE)", named)
+
+        with _Env(MAESTRO_CANONICAL_WARDROBE="0"):
+            upstream = build_character_rules_block(True)
+        self.assertIn("NEVER NAME GARMENTS", upstream)
+        self.assertIn("man in black t-shirt", upstream)
+        self.assertNotIn("CHARACTER RULES (REFERENCE IMAGE)", upstream)
+        self.assertNotIn("canonical head-to-toe", upstream)
 
     def test_stable_seed_is_deterministic_until_disabled(self):
         import hashlib
