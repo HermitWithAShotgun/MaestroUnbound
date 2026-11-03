@@ -8,6 +8,16 @@ def lyrics_context_enabled(value: object) -> bool:
 
 
 def lyric_visual_policy(enabled: bool) -> str:
+    if enabled and __import__("os").environ.get("MAESTRO_LYRIC_SYNC", "1") != "0":
+        # Local AI Helper patch: sync visuals to what is being sung.
+        return (
+            "LYRIC VISUAL CONTEXT: Lyrics guide imagery within the user's visual "
+            "concept and references. Show the concrete imagery of the words sung "
+            "in each clip's own time window during that clip, and do not pull in "
+            "imagery from lines sung elsewhere in the song. Do not add captions or "
+            "characters that conflict with the concept. The recording owns all "
+            "words and vocal timing."
+        )
     if enabled:
         return (
             "LYRIC VISUAL CONTEXT: Lyrics are optional thematic inspiration for "

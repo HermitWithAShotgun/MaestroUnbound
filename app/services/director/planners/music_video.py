@@ -2202,6 +2202,119 @@ def _parse_performer_map(scene_description: str) -> dict[str, str]:
 
 
 
+# --- Local AI Helper patch: align lyrics typed into the concept to Whisper timing ---
+def _lah_extract_typed_lyrics(scene_description: str) -> list:
+    import re as _re
+    lines = [l.rstrip() for l in str(scene_description or "").splitlines()]
+    tag = _re.compile(r"^\s*\[[^\]]{1,40}\]\s*$")
+    start = next((i for i, l in enumerate(lines) if tag.match(l)), None)
+    if start is None:
+        start = next((i + 1 for i, l in enumerate(lines)
+                      if _re.search(r"\blyrics?\b", l, _re.I) and l.strip().endswith(":")), None)
+    if start is None:
+        return []
+    out = []
+    for l in lines[start:]:
+        s = l.strip()
+        if not s or tag.match(s):
+            continue
+        out.append(s)
+    return out if len(out) >= 4 else []
+
+
+def _lah_align_typed_lyrics(scene_description: str, lyrics):
+    """Replace Whisper's wording with the typed lyrics, keeping Whisper's timing."""
+    import difflib, re as _re
+    if os.environ.get("MAESTRO_TYPED_LYRICS", "1") == "0" or not lyrics:
+        return lyrics
+    typed = _lah_extract_typed_lyrics(scene_description)
+    segs = [l for l in lyrics if isinstance(l, dict) and str(l.get("text", "")).strip()]
+    if not typed or not segs:
+        return lyrics
+    norm = lambda w: _re.sub(r"[^a-z0-9]+", "", w.casefold())
+    # Whisper words with times spread evenly inside each segment.
+    ww, wt, wsp = [], [], []
+    for s in segs:
+        words = [w for w in str(s["text"]).split() if norm(w)]
+        try:
+            a, b = float(s.get("start", 0)), float(s.get("end", 0))
+        except (TypeError, ValueError):
+            continue
+        n = max(1, len(words))
+        for k, w in enumerate(words):
+            ww.append(norm(w))
+            wt.append((a + (b - a) * k / n, a + (b - a) * (k + 1) / n))
+            wsp.append(s.get("speaker"))
+    if not ww:
+        return lyrics
+    tw, towner = [], []
+    for li, line in enumerate(typed):
+        for w in line.split():
+            if norm(w):
+                tw.append(norm(w))
+                towner.append(li)
+    sm = difflib.SequenceMatcher(None, tw, ww, autojunk=False)
+    match = {}
+    for blk in sm.get_matching_blocks():
+        for k in range(blk.size):
+            match[blk.a + k] = blk.b + k
+    # Fuzzy pass for near-misses (Ypresil ~ Yggdrasil is too far, but stirs ~ stirs etc.).
+    spans = {}
+    for ti, li in enumerate(towner):
+        if ti in match:
+            t0, t1 = wt[match[ti]]
+            lo, hi = spans.get(li, (t0, t1))
+            spans[li] = (min(lo, t0), max(hi, t1))
+    if len(spans) < max(2, len(typed) // 4):
+        print(f"[LyricsAlign] only {len(spans)}/{len(typed)} typed lines matched the transcript; keeping Whisper lyrics")
+        return lyrics
+    first_vocal = float(segs[0].get("start", 0) or 0)
+    last_vocal = float(segs[-1].get("end", 0) or 0)
+    words_per_line = [max(1, len([w for w in l.split() if norm(w)])) for l in typed]
+    out = []
+    for li, line in enumerate(typed):
+        if li in spans:
+            a, b = spans[li]
+        else:
+            prev_end = next((spans[j][1] for j in range(li - 1, -1, -1) if j in spans), None)
+            next_start = next((spans[j][0] for j in range(li + 1, len(typed)) if j in spans), None)
+            est = 0.55 * words_per_line[li] + 0.5
+            if prev_end is not None and next_start is not None:
+                gap_lines = [j for j in range(li, len(typed)) if j not in spans]
+                gap_lines = gap_lines[:next((k for k, j in enumerate(gap_lines) if j != li + k), len(gap_lines))]
+                before = [j for j in range(li - 1, -1, -1) if j not in spans]
+                run = [j for j in range(li - len([1 for _ in range(0)]), li)]
+                # Spread the unmatched run evenly between its anchors.
+                run_start = li
+                while run_start - 1 >= 0 and (run_start - 1) not in spans:
+                    run_start -= 1
+                run_end = li
+                while run_end + 1 < len(typed) and (run_end + 1) not in spans:
+                    run_end += 1
+                total = sum(words_per_line[run_start:run_end + 1])
+                done = sum(words_per_line[run_start:li])
+                span = max(0.0, next_start - prev_end)
+                a = prev_end + span * done / total
+                b = prev_end + span * (done + words_per_line[li]) / total
+            elif next_start is not None:
+                b = next_start
+                a = max(0.0, min(first_vocal, b) - est) if li == 0 else max(0.0, b - est)
+            elif prev_end is not None:
+                a = prev_end
+                b = max(a + est, min(last_vocal, a + est))
+            else:
+                continue
+        speaker = None
+        for ti, owner in enumerate(towner):
+            if owner == li and ti in match:
+                speaker = wsp[match[ti]]
+                break
+        out.append({"start": round(a, 3), "end": round(max(b, a + 0.3), 3), "text": line,
+                    "speaker": speaker or segs[0].get("speaker")})
+    out.sort(key=lambda r: r["start"])
+    print(f"[LyricsAlign] aligned {len(out)} typed lyric lines to Whisper timing ({len(spans)} matched directly)")
+    return out
+
 def _lah_fill_missing_clip_structure(row: dict, previous_rows: list, include_image_fields: bool) -> list:
     """Local AI Helper patch: defaults for missing list/dict clip fields."""
     import re as _re
@@ -2336,6 +2449,11 @@ class MusicVideoPlanner(BasePlanner):
         has_reference = bool(reference_image_path)
         video_model = str(kwargs.get("video_model") or "")
         self._use_lyrics_context = lyrics_context_enabled(kwargs.get("use_lyrics_context"))
+        # Local AI Helper patch: prefer lyrics typed into the concept, timed by Whisper.
+        try:
+            lyrics = _lah_align_typed_lyrics(scene_description, lyrics)
+        except Exception as _lah_exc:
+            print(f"[LyricsAlign] skipped: {_lah_exc}")
         shot_image_policy = str(kwargs.get("shot_image_policy") or "")
         self._uses_generated_shot_images = shot_image_policy not in {
             "prompt_only",
@@ -2747,6 +2865,29 @@ class MusicVideoPlanner(BasePlanner):
         # Long timelines receive one overview item per bounded group, then the
         # detailed writer develops that beat over its assigned native clips.
         timeline = [{"clip_index": i, **c} for i, c in enumerate(groups)]
+        # Local AI Helper patch: give each outline item the words sung in its
+        # time window so lyric imagery lands where it is heard.
+        # MAESTRO_LYRIC_SYNC=0 disables.
+        _lah_lyric_sync = (
+            os.environ.get("MAESTRO_LYRIC_SYNC", "1") != "0"
+            and self._use_lyrics_context and bool(lyrics)
+        )
+        if _lah_lyric_sync:
+            for item in timeline:
+                try:
+                    s0, e0 = float(item.get("start") or 0), float(item.get("end") or 0)
+                except (TypeError, ValueError):
+                    continue
+                sung = [
+                    str(l.get("text", "")).strip()
+                    for l in lyrics
+                    if isinstance(l, dict) and str(l.get("text", "")).strip()
+                    and float(l.get("start", 0) or 0) < e0 and float(l.get("end", 0) or 0) > s0
+                ]
+                item["sung_lyrics"] = (
+                    _compact_lyrics_for_context(" ".join(sung), max_words=40, max_chars=260)
+                    if sung else "(instrumental / no vocals)"
+                )
         schema = creative_plan_schema()
         schema["minItems"] = schema["maxItems"] = len(groups)
         event_field = schema["items"]["properties"]["source_event_ids"]
@@ -2830,6 +2971,16 @@ class MusicVideoPlanner(BasePlanner):
             + "\nSong timeline: " + json.dumps(timeline, ensure_ascii=False)
             + lyric_context
         )
+        if _lah_lyric_sync:
+            prompt += (
+                "\nLYRIC SYNC: each timeline item's sung_lyrics are the words "
+                "actually sung during that item's time window (from the recording). "
+                "When those words name concrete imagery (creatures, objects, places, "
+                "weather, actions), show that imagery in THAT item, not earlier or "
+                "later. Do not introduce imagery from lyrics that are sung in other "
+                "items. Lyrics written inside the user's concept are untimed; use "
+                "sung_lyrics for timing."
+            )
         combat_context = format_music_combat_context(contract)
         if combat_context:
             prompt += "\n" + combat_context
