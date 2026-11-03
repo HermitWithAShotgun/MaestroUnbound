@@ -13,6 +13,9 @@ import json
 import math
 import os
 import re
+# Local AI Helper patch: skip the strict typed physical-continuity ledger (as Maestro already does for MiniMax H3).
+# Local LLMs keep getting its JSON shape slightly wrong. Set MAESTRO_PHYSICAL_LEDGER=1 to restore it.
+_LAH_SKIP_PHYSICAL_LEDGER = os.environ.get("MAESTRO_PHYSICAL_LEDGER", "0") != "1"
 from typing import Optional, Any
 
 from ..schema import (
@@ -2196,6 +2199,113 @@ def _parse_performer_map(scene_description: str) -> dict[str, str]:
     return result
 
 
+
+
+
+def _lah_fill_missing_clip_structure(row: dict, previous_rows: list, include_image_fields: bool) -> list:
+    """Local AI Helper patch: defaults for missing list/dict clip fields."""
+    import re as _re
+    prev = next((p for p in reversed(previous_rows or []) if isinstance(p, dict)), {})
+    filled = []
+    beats = row.get("action_beats")
+    if isinstance(beats, str) and beats.strip():
+        beats = [beats.strip()]
+    if not isinstance(beats, list) or not any(isinstance(b, str) and b.strip() for b in beats):
+        beats = None
+        for alias in ("beats", "actions", "action", "actionBeats"):
+            value = row.get(alias)
+            if isinstance(value, list) and any(isinstance(b, str) and b.strip() for b in value):
+                beats = [str(b).strip() for b in value if isinstance(b, str) and b.strip()]
+                break
+            if isinstance(value, str) and value.strip():
+                beats = [value.strip()]
+                break
+        if not beats:
+            prompt = str(row.get("video_prompt") or "")
+            prompt = _re.sub(r"\[[^\]]*\]", " ", prompt)
+            sentences = [s.strip() for s in _re.split(r"(?<=[.!?])\s+", prompt) if len(s.strip()) > 12]
+            beats = sentences[:4] or ([str(row.get("ending_beat")).strip()] if str(row.get("ending_beat") or "").strip() else None)
+        if beats:
+            row["action_beats"] = beats
+            filled.append("action_beats")
+    if not isinstance(row.get("subjects_on_screen"), list):
+        subjects = prev.get("subjects_on_screen")
+        row["subjects_on_screen"] = list(subjects) if isinstance(subjects, list) else []
+        filled.append("subjects_on_screen")
+    camera = row.get("camera_plan")
+    if isinstance(camera, str) and camera.strip():
+        row["camera_plan"] = {"framing": camera.strip()}
+        filled.append("camera_plan")
+    elif not isinstance(camera, dict) or not str(camera.get("framing") or "").strip():
+        camera = dict(camera) if isinstance(camera, dict) else {}
+        prev_cam = prev.get("camera_plan") if isinstance(prev.get("camera_plan"), dict) else {}
+        camera["framing"] = str(prev_cam.get("framing") or "medium shot").strip() or "medium shot"
+        row["camera_plan"] = camera
+        filled.append("camera framing")
+    if not isinstance(row.get("window_prompts"), list):
+        row["window_prompts"] = []
+        filled.append("window_prompts")
+    if include_image_fields and not isinstance(row.get("visual_changes"), list):
+        row["visual_changes"] = []
+        filled.append("visual_changes")
+    return filled
+
+def _lah_fill_missing_clip_fields(row: dict, previous_rows: list, required_text: list) -> list:
+    """Local AI Helper patch: best-effort defaults for missing clip text fields."""
+
+    def _ok(value):
+        return isinstance(value, str) and value.strip()
+
+    def _text(value):
+        if _ok(value):
+            return value.strip()
+        if isinstance(value, list):
+            joined = " ".join(str(v).strip() for v in value if isinstance(v, (str, int, float)) and str(v).strip())
+            return joined or None
+        return None
+
+    aliases = {
+        "scene_goal": ("goal", "sceneGoal", "scene_summary", "summary", "purpose", "description"),
+        "scene_type": ("sceneType", "type", "shot_type"),
+        "environment": ("setting", "location", "env"),
+        "visual_style": ("visualStyle", "style"),
+        "lighting": ("light", "lights"),
+        "mood": ("tone", "emotion", "atmosphere"),
+        "ending_beat": ("endingBeat", "end_beat", "final_beat"),
+        "video_prompt": ("videoPrompt", "prompt"),
+        "image_prompt": ("imagePrompt",),
+    }
+    prev = next((p for p in reversed(previous_rows or []) if isinstance(p, dict)), {})
+    prompt = _text(row.get("video_prompt")) or ""
+    first_sentence = prompt.split(". ")[0].strip()[:240] if prompt else ""
+    beats = row.get("action_beats") if isinstance(row.get("action_beats"), list) else []
+    last_beat = next((str(b).strip() for b in reversed(beats) if isinstance(b, str) and b.strip()), "")
+    filled = []
+    for field in required_text:
+        if _ok(row.get(field)):
+            continue
+        value = None
+        for alias in aliases.get(field, ()):
+            value = _text(row.get(alias))
+            if value:
+                break
+        if not value and field in ("scene_type", "environment", "visual_style", "lighting", "mood"):
+            value = _text(prev.get(field))
+        if not value and field == "scene_goal":
+            value = first_sentence or last_beat
+        if not value and field == "ending_beat":
+            value = last_beat or (prompt.split(". ")[-1].strip()[:240] if prompt else "")
+        if not value and field == "image_prompt":
+            value = _text(prev.get("image_prompt")) or prompt
+        if not value and field == "scene_type":
+            value = "performance"
+        if not value and field in ("environment", "visual_style", "lighting", "mood"):
+            value = "as established in the scene description"
+        if value:
+            row[field] = value
+            filled.append(field)
+    return filled
+
 class MusicVideoPlanner(BasePlanner):
     skill_type = "music_video"
 
@@ -2469,7 +2579,7 @@ class MusicVideoPlanner(BasePlanner):
             speaker_names=speaker_names,
             vocal_activity=vocal_activity,
             project_context=scene_description,
-            ignore_physical_state_ledger=video_model.lower().startswith("minimax_h3"),
+            ignore_physical_state_ledger=video_model.lower().startswith("minimax_h3") or _LAH_SKIP_PHYSICAL_LEDGER,
         )
 
         total_duration = sum(c.get("end", 0) - c.get("start", 0) for c in clips) if clips else None
@@ -2943,7 +3053,7 @@ class MusicVideoPlanner(BasePlanner):
             response = self._call_llm_json(
                 user_prompt=prompt + repair_context,
                 system_prompt=outline_system_prompt,
-                max_tokens=max(2048, 160 * len(groups) + 1024),
+                max_tokens=max(4096, 400 * len(groups) + 2048),
                 temperature=0.55, thinking_budget=0,
                 json_schema=response_schema,
                 remote_json_schema=True,
@@ -3305,6 +3415,19 @@ class MusicVideoPlanner(BasePlanner):
             )
         if include_image_fields:
             required_text.extend(("image_source", "image_prompt"))
+            # Local AI Helper patch: default a missing/odd image_source like short_film does.
+            if str(row.get("image_source") or "").strip().casefold() not in {"original", "previous"}:
+                row["image_source"] = "previous" if index else "original"
+        # Local AI Helper patch: local LLMs sometimes drop a descriptive field.
+        # Fill it from an alias, the previous clip, or the clip's own prompt
+        # instead of failing the whole plan. MAESTRO_STRICT_CLIP_FIELDS=1 disables.
+        if os.environ.get("MAESTRO_STRICT_CLIP_FIELDS", "0") != "1":
+            _lah_filled = _lah_fill_missing_clip_fields(row, previous_rows, required_text)
+            if _lah_filled:
+                print(f"[MusicVideoPlanner] clip {index + 1}: filled missing {', '.join(_lah_filled)}")
+            _lah_struct = _lah_fill_missing_clip_structure(row, previous_rows, include_image_fields)
+            if _lah_struct:
+                print(f"[MusicVideoPlanner] clip {index + 1}: filled missing {', '.join(_lah_struct)}")
         for field in required_text:
             if not isinstance(row.get(field), str) or not row[field].strip():
                 return f"clip {index + 1} is missing a usable {field}"
@@ -3799,7 +3922,7 @@ class MusicVideoPlanner(BasePlanner):
                     validate_visual_timing=is_minimax_h3,
                     require_stable_cast_identity=is_minimax_h3,
                     require_source_physical_state=False,
-                    ignore_physical_state_ledger=is_minimax_h3,
+                    ignore_physical_state_ledger=is_minimax_h3 or _LAH_SKIP_PHYSICAL_LEDGER,
                     require_native_single_clip=is_minimax_h3,
                     source_events_for_row=(
                         _assigned_source_events_for_clip(clips[index]) or assigned_events
@@ -3842,7 +3965,7 @@ class MusicVideoPlanner(BasePlanner):
                         current[index - 1] if index else None, repair=True,
                     ),
                     batch_size=batch_size,
-                    ignore_physical_state_ledger=is_minimax_h3,
+                    ignore_physical_state_ledger=is_minimax_h3 or _LAH_SKIP_PHYSICAL_LEDGER,
                 )
             return rows
 
@@ -3948,6 +4071,24 @@ class MusicVideoPlanner(BasePlanner):
             "video-only output schema."
             if not uses_generated_images else ""
         )
+        no_reference_rules = (
+            "NO-REFERENCE CHARACTER CONTINUITY (TEXT-ONLY):\n"
+            "- No reference photo or generated start image exists. Every "
+            "video_prompt must carry the character's full head-to-toe wardrobe "
+            "word-for-word. That wardrobe clause is mandatory and is exempt "
+            "from the short-prompt guidance.\n"
+            "- Reuse the exact same wardrobe wording in every shot where the "
+            "character appears. Never paraphrase or omit it, or the model will "
+            "invent new clothing on every cut.\n"
+            "- Set continuity_strategy to \"continuous\" when the same performer "
+            "continues the same action in the same location with no intended "
+            "time jump. Do not default to \"independent\" just because the shot "
+            "is text-only: independent cuts make wardrobe, hair, and props drift.\n"
+            "- Use \"independent\" only for a genuine change of place, time, or "
+            "subject, and \"extend_previous\" only when the next shot should "
+            "literally continue the previous final frame."
+            if not has_asset_references and not is_minimax_h3 else ""
+        )
         reference_aesthetic_rules = (
             """VISUAL AESTHETIC — the reference photo defines the visual style for the entire music video.
 Match its aesthetic (color grading, film texture, era, tone) in every image_prompt unless the
@@ -3998,6 +4139,8 @@ No visual reference was provided. Follow the Scene Concept, which may be narrati
 {f"You are given a REFERENCE PHOTO. Use it to identify appearance, clothing, and setting." if has_reference else ""}
 
 {char_rules}
+
+{no_reference_rules}
 
 {camera_block}
 
