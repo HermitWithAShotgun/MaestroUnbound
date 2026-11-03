@@ -13,6 +13,10 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 
 from services.director.lyrics_context import lyric_visual_policy
+from services.director.music_narrative import (
+    build_music_narrative_contract,
+    music_narrative_row_issue,
+)
 from services.director.policies import build_character_rules_block
 from services.director.schema import CharacterProfile
 from services.director_pipeline import _director_stable_seed
@@ -254,6 +258,159 @@ class PlannerFallbackTests(unittest.TestCase):
         with patch.object(planner, "_call_llm_json", return_value=outline) as call:
             planner._plan_music_arc(clips, "A stage performance.", lyrics=[])
         self.assertEqual(call.call_args.kwargs["max_tokens"], 4096)
+
+
+_NORDIC_WALK = (
+    "A woman walks barefoot through a misty, mystical, barren Nordic landscape. "
+    "There is snow on the Tundra, but she walks barefoot. "
+    "She keeps walking and singing."
+)
+_WALK_EVENTS = [
+    {
+        "event_id": "M1",
+        "text": "walks barefoot through a misty, mystical, barren Nordic landscape",
+        "kind": "action",
+        "actor_aliases": ["woman"],
+    },
+    {
+        "event_id": "M2",
+        "text": "walks barefoot",
+        "kind": "action",
+        "actor_aliases": ["tundra"],
+    },
+    {"event_id": "M3", "text": "walking", "kind": "action"},
+]
+
+
+class NarrativeWalkOrderTests(unittest.TestCase):
+    def test_repeated_barefoot_walk_collapses_to_one_milestone(self):
+        with _Env(MAESTRO_STRICT_NARRATIVE=None):
+            events = build_music_narrative_contract(_NORDIC_WALK)["events"]
+        self.assertEqual([event["text"] for event in events], [
+            "walks barefoot through a misty, mystical, barren Nordic landscape",
+        ])
+        self.assertEqual(events[0]["actor_aliases"], ["woman"])
+        self.assertEqual(events[0]["event_id"], "M1")
+
+        with _Env(MAESTRO_STRICT_NARRATIVE="1"):
+            strict = build_music_narrative_contract(_NORDIC_WALK)["events"]
+        self.assertEqual([event["text"] for event in strict], [
+            "walks barefoot through a misty, mystical, barren Nordic landscape",
+            "walks barefoot",
+            "walking",
+        ])
+        self.assertEqual(strict[1]["actor_aliases"], ["tundra"])
+        self.assertNotIn("actor_aliases", strict[2])
+
+    def test_scenery_actor_and_actorless_scrap_are_not_milestones(self):
+        with _Env(MAESTRO_STRICT_NARRATIVE=None):
+            self.assertEqual(
+                build_music_narrative_contract("She keeps walking and singing.")["events"],
+                [],
+            )
+            self.assertEqual(
+                build_music_narrative_contract(
+                    "There is snow on the Tundra, but she walks barefoot."
+                )["events"],
+                [],
+            )
+            kept = build_music_narrative_contract("The woman walks barefoot.")["events"]
+        self.assertEqual(kept[0]["text"], "walks barefoot")
+        self.assertEqual(kept[0]["actor_aliases"], ["woman"])
+
+    def test_a_later_walk_to_a_different_place_stays(self):
+        source = (
+            "A woman walks barefoot through a misty, mystical, barren Nordic landscape. "
+            "The woman walks across the frozen bridge."
+        )
+        with _Env(MAESTRO_STRICT_NARRATIVE=None):
+            events = build_music_narrative_contract(source)["events"]
+        self.assertEqual([event["text"] for event in events], [
+            "walks barefoot through a misty, mystical, barren Nordic landscape",
+            "walks across the frozen bridge",
+        ])
+        self.assertTrue(all(event["actor_aliases"] == ["woman"] for event in events))
+
+    def test_walking_away_on_clip_1_does_not_fail_a_later_walk(self):
+        allocation = [
+            {"event_id": "M1", "clip_index": 2},
+            {"event_id": "M2", "clip_index": 8},
+            {"event_id": "M3", "clip_index": 14},
+        ]
+        row = {
+            "source_event_ids": [],
+            "video_prompt": "The woman stands in the snow and sings to camera.",
+            "ending_beat": "She turns, walking away into the mist.",
+        }
+        with _Env(MAESTRO_STRICT_NARRATIVE=None, MAESTRO_NARRATIVE_STORY_ORDER=None):
+            issue = music_narrative_row_issue(
+                row, contract={"events": _WALK_EVENTS}, allocation=allocation, index=0,
+            )
+        self.assertIsNone(issue)
+
+        with _Env(MAESTRO_STRICT_NARRATIVE="1", MAESTRO_NARRATIVE_STORY_ORDER=None):
+            strict = music_narrative_row_issue(
+                row, contract={"events": _WALK_EVENTS}, allocation=allocation, index=0,
+            )
+        self.assertIn("future music narrative event M3", strict or "")
+        self.assertIn("clip 15", strict or "")
+
+        with _Env(MAESTRO_STRICT_NARRATIVE=None, MAESTRO_NARRATIVE_STORY_ORDER=None):
+            built = build_music_narrative_contract(_NORDIC_WALK)
+            early_walk = {
+                "source_event_ids": [],
+                "video_prompt": "The woman is walking away through the snow, singing to camera.",
+                "ending_beat": "She keeps walking away.",
+            }
+            self.assertIsNone(music_narrative_row_issue(
+                early_walk,
+                contract=built,
+                allocation=[{"event_id": "M1", "clip_index": 14}],
+                index=0,
+            ))
+
+    def test_assigned_walk_is_still_required_on_its_own_clip(self):
+        with _Env(MAESTRO_STRICT_NARRATIVE=None):
+            contract = build_music_narrative_contract(
+                "A singer walks along the shoreline."
+            )
+        issue = music_narrative_row_issue(
+            {
+                "source_event_ids": ["M1"],
+                "video_prompt": "The singer stands still and sings to camera.",
+                "ending_beat": "walking away",
+            },
+            contract=contract,
+            allocation=[{"event_id": "M1", "clip_index": 0}],
+            index=0,
+        )
+        self.assertIn("source verb family", issue or "")
+
+    def test_story_order_switch_skips_the_future_hard_fail_only(self):
+        contract = build_music_narrative_contract("The kitten climbs on the dragon.")
+        early = {
+            "source_event_ids": [],
+            "video_prompt": "The kitten climbs on the dragon as an early independent cut.",
+        }
+        mounted = {
+            "source_event_ids": [],
+            "video_prompt": "Independent cut: the kitten is perched on the dragon, singing to camera.",
+        }
+        allocation = [{"event_id": "M1", "clip_index": 14}]
+        with _Env(MAESTRO_NARRATIVE_STORY_ORDER=None, MAESTRO_STRICT_NARRATIVE=None):
+            issue = music_narrative_row_issue(
+                early, contract=contract, allocation=allocation, index=0,
+            )
+        self.assertIn("future music narrative event M1", issue or "")
+
+        with _Env(MAESTRO_NARRATIVE_STORY_ORDER="0", MAESTRO_STRICT_NARRATIVE="1"):
+            self.assertIsNone(music_narrative_row_issue(
+                early, contract=contract, allocation=allocation, index=0,
+            ))
+            boarding = music_narrative_row_issue(
+                mounted, contract=contract, allocation=allocation, index=0,
+            )
+        self.assertIn("pending boarding", boarding or "")
 
 
 class LyricSyncTests(unittest.TestCase):
