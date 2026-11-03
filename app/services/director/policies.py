@@ -319,11 +319,34 @@ def build_character_rules_block(
             "collapse a named identity to a generic man, woman, or character.\n"
             "- Do not invent names that the user or screenplay did not supply."
         )
-    else:
+    elif has_reference:
         from .guide_loader import load_guide
         base = load_guide("character_identification_rules.md")
         if not base:
             base = "CHARACTER RULES:\n- Describe characters by appearance, not names."
+    else:
+        # No reference image exists, so the reference-image guidance (which
+        # bans naming garments because "the reference already shows them")
+        # would strip every wardrobe description.  Without a visual anchor the
+        # video model re-invents clothing on every independently generated
+        # shot, so require one canonical wardrobe repeated verbatim instead.
+        base = (
+            "CHARACTER RULES (NO REFERENCE IMAGE):\n"
+            "- NEVER use character names in image_prompt, video_prompt, "
+            "keyframe_prompts, window_prompts, or subjects_on_screen "
+            "visual_description. Names are allowed only inside quoted dialogue.\n"
+            "- No reference image exists in this workflow. The image/video "
+            "model has no visual memory between shots, so every prompt must "
+            "restate the character's concrete appearance.\n"
+            "- Define ONE canonical head-to-toe wardrobe per character "
+            "(garment types, colors, materials, layers, accessories, visible "
+            "footwear) and copy that exact wording into every prompt where the "
+            "character appears. Do not paraphrase, shorten, or vary it.\n"
+            "- If the outfit genuinely changes, show the change visibly and "
+            "then reuse the new wardrobe wording in every later shot.\n"
+            "- Keep age, gender, body type, hair, face, and distinguishing "
+            "features identical in every shot."
+        )
 
     lines = [base]
     if has_reference:
@@ -367,7 +390,10 @@ def build_character_rules_block(
                 # image models need visible descriptions, not bare names.
                 lines.append(f"  * {c.id}: {desc}")
         lines.append(
-            "- The descriptions above are REFERENCE-PHOTO descriptions. "
+            "- The descriptions above are CANONICAL identity and wardrobe "
+            "references. Repeat their wardrobe wording verbatim in every shot."
+            if not has_reference
+            else "- The descriptions above are REFERENCE-PHOTO descriptions. "
             "If the screenplay transforms a character (e.g. into a knight, "
             "wizard, vampire, queen), describe them as transformed in shot "
             "prompts. The reference photo is for IDENTITY only."
