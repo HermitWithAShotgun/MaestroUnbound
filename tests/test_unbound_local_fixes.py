@@ -1,0 +1,331 @@
+"""Unbound local fixes: remote token guard, clip fallbacks, lyric sync.
+
+These checks lock the behavior ported from the owner's running install.
+Each switch is an environment variable and defaults to the install's behavior.
+"""
+import json
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
+
+from services.director.lyrics_context import lyric_visual_policy
+from services.director.planners import music_video
+from services.director.planners.music_video import (
+    MusicVideoPlanner,
+    _lah_align_typed_lyrics,
+    _lah_extract_typed_lyrics,
+)
+from services import llm_service
+
+
+_TYPED_SCENE = "\n".join([
+    "A forest performance.",
+    "",
+    "[Verse]",
+    "Alpha bravo charlie delta",
+    "Echo foxtrot golf hotel",
+    "India juliet kilo lima",
+    "Mike november oscar papa",
+])
+_WHISPER = [
+    {"start": 0, "end": 2, "text": "Alpha bravo charlie delta", "speaker": "lead"},
+    {"start": 2, "end": 4, "text": "Echo foxtrot golf hotel", "speaker": "lead"},
+    {"start": 4, "end": 6, "text": "India juliet kilo lima", "speaker": "lead"},
+    {"start": 6, "end": 8, "text": "Mike november oscar papa", "speaker": "lead"},
+]
+
+
+class _Env:
+    def __init__(self, **values):
+        self.values = values
+        self.previous = {}
+
+    def __enter__(self):
+        for key, value in self.values.items():
+            self.previous[key] = os.environ.get(key)
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        return self
+
+    def __exit__(self, *_exc):
+        for key, value in self.previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+class RemoteLlmRobustnessTests(unittest.TestCase):
+    def _finalize(self, payload, provider="remote"):
+        with patch.object(llm_service, "_provider", provider), \
+                patch.object(llm_service, "_model_id", "test-model"), \
+                patch.object(llm_service, "record_payload", side_effect=lambda prepared, **_k: prepared):
+            return llm_service._finalize_payload(payload)
+
+    def test_remote_thinking_off_sends_reasoning_effort_none_and_a_nonce(self):
+        with _Env(MAESTRO_REMOTE_NONCE=None):
+            prepared = self._finalize({
+                "messages": [{"role": "user", "content": "Describe the shot."}],
+                "enable_thinking": False,
+            })
+        self.assertEqual(prepared["reasoning_effort"], "none")
+        content = prepared["messages"][0]["content"]
+        nonce, _, rest = content.partition("\n")
+        self.assertRegex(nonce, r"^\[request [0-9a-f]{12}\]$")
+        self.assertEqual(rest, "Describe the shot.")
+
+    def test_nonce_prefixes_list_content_and_can_be_disabled(self):
+        with _Env(MAESTRO_REMOTE_NONCE="0"):
+            prepared = self._finalize({
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "keep me"},
+                ]}],
+                "enable_thinking": False,
+            })
+        self.assertEqual(prepared["messages"][0]["content"], [
+            {"type": "text", "text": "keep me"},
+        ])
+        self.assertEqual(prepared["reasoning_effort"], "none")
+
+    def test_existing_reasoning_effort_and_local_provider_are_left_alone(self):
+        with _Env(MAESTRO_REMOTE_NONCE=None):
+            prepared = self._finalize({
+                "messages": [{"role": "user", "content": "hi"}],
+                "enable_thinking": False,
+                "reasoning_effort": "low",
+            })
+        self.assertEqual(prepared["reasoning_effort"], "low")
+        self.assertTrue(prepared["messages"][0]["content"].startswith("[request "))
+
+        local = self._finalize({
+            "messages": [{"role": "user", "content": "hi"}],
+            "enable_thinking": False,
+        }, provider="local")
+        self.assertNotIn("reasoning_effort", local)
+        self.assertEqual(local["messages"][0]["content"], "hi")
+
+    def test_token_guard_stops_at_max_tokens_plus_32(self):
+        lines = []
+        for _ in range(50):
+            lines.append("data: " + json.dumps({
+                "choices": [{"delta": {"content": "x"}, "finish_reason": None}],
+            }))
+        lines.append("data: [DONE]")
+
+        class _Resp:
+            encoding = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def raise_for_status(self):
+                return None
+
+            def iter_lines(self, decode_unicode=True):
+                return iter(lines)
+
+        captured = {}
+
+        def _post(url, json=None, headers=None, timeout=None, stream=None):
+            captured.update(url=url, json=json, headers=headers, timeout=timeout, stream=stream)
+            return _Resp()
+
+        with patch.object(llm_service, "_server_url", return_value="http://llm.example"), \
+                patch.object(llm_service, "_api_headers", return_value={"Authorization": "Bearer t"}), \
+                patch.object(llm_service.requests, "post", side_effect=_post):
+            resp = llm_service._lah_capped_remote_completion({"messages": [], "max_tokens": 10}, 10)
+
+        self.assertTrue(captured["stream"])
+        self.assertTrue(captured["json"]["stream"])
+        self.assertEqual(captured["json"]["stream_options"], {"include_usage": True})
+        self.assertEqual(captured["timeout"], (10, 600))
+        data = resp.json()
+        self.assertEqual(data["choices"][0]["finish_reason"], "length")
+        self.assertEqual(data["choices"][0]["message"]["content"], "x" * 42)
+        self.assertEqual(data["usage"]["completion_tokens"], 42)
+
+    def test_token_guard_keeps_a_finished_short_reply(self):
+        line = "data: " + json.dumps({
+            "choices": [{
+                "delta": {"content": "done", "reasoning_content": ""},
+                "finish_reason": "stop",
+            }],
+            "usage": {"completion_tokens": 1},
+        })
+
+        class _Resp:
+            encoding = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def raise_for_status(self):
+                return None
+
+            def iter_lines(self, decode_unicode=True):
+                return iter([line, "data: [DONE]"])
+
+        with patch.object(llm_service, "_server_url", return_value="http://llm.example"), \
+                patch.object(llm_service, "_api_headers", return_value={}), \
+                patch.object(llm_service.requests, "post", return_value=_Resp()):
+            data = llm_service._lah_capped_remote_completion({"messages": []}, 100).json()
+        self.assertEqual(data["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(data["choices"][0]["message"]["content"], "done")
+        self.assertEqual(data["usage"]["completion_tokens"], 1)
+
+
+class PlannerFallbackTests(unittest.TestCase):
+    def _issue(self, row, index=0, **env):
+        planner = MusicVideoPlanner(llm_generate=lambda **_kw: "[]")
+        with _Env(**env):
+            issue = planner._music_video_row_issue(
+                index, row, [],
+                scene_description="A rain-soaked rooftop concert.",
+                include_image_fields=True,
+                ignore_physical_state_ledger=True,
+            )
+        return issue
+
+    def test_incomplete_clip_row_is_filled_and_image_source_defaults(self):
+        row = {"video_prompt": "The singer steps into a blue hallway and looks back over one shoulder."}
+        issue = self._issue(row, index=0)
+        self.assertTrue(row["scene_goal"])
+        self.assertEqual(row["scene_type"], "performance")
+        self.assertEqual(row["image_source"], "original")
+        self.assertTrue(row["action_beats"])
+        self.assertEqual(row["subjects_on_screen"], [])
+        self.assertEqual(row["camera_plan"]["framing"], "medium shot")
+        self.assertEqual(row["window_prompts"], [])
+        self.assertEqual(row["visual_changes"], [])
+        self.assertNotIn("missing a usable", issue or "")
+
+        later = {"video_prompt": "The drummer turns toward the window as the lights dim to amber."}
+        self._issue(later, index=1)
+        self.assertEqual(later["image_source"], "previous")
+
+    def test_strict_clip_fields_keeps_missing_text_but_still_defaults_image_source(self):
+        row = {"video_prompt": "The singer steps into a blue hallway and looks back over one shoulder."}
+        issue = self._issue(row, MAESTRO_STRICT_CLIP_FIELDS="1")
+        self.assertIn("missing a usable scene_goal", issue)
+        self.assertNotIn("scene_goal", row)
+        self.assertEqual(row["image_source"], "original")
+
+    def test_physical_ledger_is_skipped_unless_the_env_switch_is_set_at_import(self):
+        self.assertTrue(music_video._LAH_SKIP_PHYSICAL_LEDGER)
+        import importlib
+        with _Env(MAESTRO_PHYSICAL_LEDGER="1"):
+            importlib.reload(music_video)
+            self.assertFalse(music_video._LAH_SKIP_PHYSICAL_LEDGER)
+        with _Env(MAESTRO_PHYSICAL_LEDGER=None):
+            importlib.reload(music_video)
+        self.assertTrue(music_video._LAH_SKIP_PHYSICAL_LEDGER)
+
+    def test_outline_token_budget_is_larger(self):
+        clips = [{"start": i * 10, "end": (i + 1) * 10} for i in range(4)]
+        outline = [dict(
+            clip_index=i,
+            visual_beat="The performer keeps moving through the hall.",
+            purpose="Develop the performance",
+            environment="the hall",
+            camera="fixed view",
+            source_event_ids=[],
+            intentional_reprise=False,
+            reprise_reason="",
+        ) for i in range(4)]
+        planner = MusicVideoPlanner(llm_generate=lambda **_kw: "[]")
+        planner._configure_planning_runtime({}, kind="music_video", fingerprint_payload={"budget": True})
+        planner._music_narrative_contract = {"events": [], "source": "A stage performance."}
+        planner._use_lyrics_context = False
+        with patch.object(planner, "_call_llm_json", return_value=outline) as call:
+            planner._plan_music_arc(clips, "A stage performance.", lyrics=[])
+        self.assertEqual(call.call_args.kwargs["max_tokens"], 4096)
+
+
+class LyricSyncTests(unittest.TestCase):
+    def test_policy_is_sync_oriented_until_disabled(self):
+        with _Env(MAESTRO_LYRIC_SYNC=None):
+            sync = lyric_visual_policy(True)
+        self.assertIn("each clip's own time window", sync)
+        self.assertNotIn("optional thematic inspiration", sync)
+        with _Env(MAESTRO_LYRIC_SYNC="0"):
+            classic = lyric_visual_policy(True)
+        self.assertIn("optional thematic inspiration", classic)
+        self.assertIn("DISABLED", lyric_visual_policy(False))
+
+    def test_typed_lyrics_replace_whisper_wording_and_keep_timing(self):
+        with _Env(MAESTRO_TYPED_LYRICS=None):
+            aligned = _lah_align_typed_lyrics(_TYPED_SCENE, _WHISPER)
+        self.assertEqual([row["text"] for row in aligned], [
+            "Alpha bravo charlie delta",
+            "Echo foxtrot golf hotel",
+            "India juliet kilo lima",
+            "Mike november oscar papa",
+        ])
+        self.assertEqual(aligned[0]["start"], 0.0)
+        self.assertEqual(aligned[0]["end"], 2.0)
+        self.assertEqual(aligned[-1]["start"], 6.0)
+        self.assertEqual(aligned[-1]["speaker"], "lead")
+
+        with _Env(MAESTRO_TYPED_LYRICS="0"):
+            self.assertIs(_lah_align_typed_lyrics(_TYPED_SCENE, _WHISPER), _WHISPER)
+
+    def test_short_or_unmatched_typed_lyrics_leave_whisper_alone(self):
+        self.assertEqual(_lah_extract_typed_lyrics("[Verse]\nonly three\nshort\nlines"), [])
+        scene = "[Verse]\n" + "\n".join(f"completely different line {i}" for i in range(6))
+        with _Env(MAESTRO_TYPED_LYRICS=None):
+            self.assertIs(_lah_align_typed_lyrics(scene, _WHISPER), _WHISPER)
+
+    def _outline_prompt(self, *, lyric_sync, use_lyrics):
+        clips = [{"start": i * 10, "end": (i + 1) * 10} for i in range(4)]
+        lyrics = [{"start": 0, "end": 8, "text": "Purple submarines carry cinnamon clocks", "speaker": "singer"}]
+        outline = [dict(
+            clip_index=i,
+            visual_beat=f"Beat {i} stays specific to this window.",
+            purpose="Develop the performance",
+            environment="the hall",
+            camera="fixed view",
+            source_event_ids=[],
+            intentional_reprise=False,
+            reprise_reason="",
+        ) for i in range(4)]
+        planner = MusicVideoPlanner(llm_generate=lambda **_kw: "[]")
+        planner._configure_planning_runtime({}, kind="music_video", fingerprint_payload={"sync": lyric_sync, "lyrics": use_lyrics})
+        planner._music_narrative_contract = {"events": [], "source": "A stage performance."}
+        planner._use_lyrics_context = use_lyrics
+        with _Env(MAESTRO_LYRIC_SYNC=lyric_sync), \
+                patch.object(planner, "_call_llm_json", return_value=outline) as call:
+            planner._plan_music_arc(clips, "A stage performance.", lyrics=lyrics)
+        return call.call_args.kwargs["user_prompt"]
+
+    def test_outline_timeline_carries_sung_lyrics_for_each_window(self):
+        prompt = self._outline_prompt(lyric_sync=None, use_lyrics=True)
+        self.assertIn("LYRIC SYNC:", prompt)
+        self.assertIn("each clip's own time window", prompt)
+        self.assertIn('"sung_lyrics": "Purple submarines carry cinnamon clocks"', prompt)
+        self.assertEqual(prompt.count("(instrumental / no vocals)"), 3)
+
+        off = self._outline_prompt(lyric_sync="0", use_lyrics=True)
+        self.assertNotIn("LYRIC SYNC:", off)
+        self.assertNotIn("sung_lyrics", off)
+        self.assertIn("optional thematic inspiration", off)
+        self.assertIn("Purple submarines carry cinnamon clocks", off)
+
+        disabled = self._outline_prompt(lyric_sync=None, use_lyrics=False)
+        self.assertNotIn("sung_lyrics", disabled)
+        self.assertNotIn("Purple submarines", disabled)
+
+
+if __name__ == "__main__":
+    unittest.main()
