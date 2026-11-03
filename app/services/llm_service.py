@@ -825,6 +825,30 @@ def _finalize_payload(payload: dict) -> dict:
             f"accepted by provider={_provider}: {', '.join(dropped)}"
         )
     prepared["model"] = _model_id
+    # Local AI Helper patch: Ollama-style servers think by default and hide
+    # it in a separate field that still eats max_tokens. Turn it off when
+    # Maestro asked for no thinking.
+    if _provider == "remote" and payload.get("enable_thinking") is False and not prepared.get("reasoning_effort"):
+        prepared["reasoning_effort"] = "none"
+    # Local AI Helper patch: put a random tag at the very start of each remote
+    # request so Ollama/llama.cpp never reuses a stale prompt cache. Hybrid
+    # models like Qwen3.5/3.8 sometimes never stop after a cache reuse.
+    # Set MAESTRO_REMOTE_NONCE=0 to disable.
+    if _provider == "remote" and os.environ.get("MAESTRO_REMOTE_NONCE", "1") != "0":
+        try:
+            import uuid as _lah_uuid
+            _tag = f"[request {_lah_uuid.uuid4().hex[:12]}]"
+            _msgs = prepared.get("messages") or []
+            if _msgs:
+                _first = dict(_msgs[0])
+                _content = _first.get("content")
+                if isinstance(_content, str):
+                    _first["content"] = f"{_tag}\n{_content}"
+                elif isinstance(_content, list):
+                    _first["content"] = [{"type": "text", "text": _tag}, *_content]
+                prepared["messages"] = [_first, *_msgs[1:]]
+        except Exception as _lah_exc:
+            print(f"[LLM] nonce patch skipped: {_lah_exc}")
     return record_payload(prepared, model_id=_model_id)
 
 
@@ -2580,6 +2604,91 @@ def _messages_have_images(messages: list) -> bool:
 
 @keep_loaded()
 @traced
+# --- Local AI Helper patch: token guard for remote OpenAI-compatible servers ---
+class _LahCappedResponse:
+    def __init__(self, data):
+        self._data = data
+        self.encoding = "utf-8"
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self._data
+
+
+def _lah_capped_remote_completion(prepared: dict, max_tokens: int):
+    """Stream a remote chat completion and abort it once it overruns.
+
+    Some Ollama builds ignore max_tokens on /v1/chat/completions, so a model
+    that never emits a stop token generates forever and blocks the server's
+    only slot. Streaming lets us count tokens and close the connection,
+    which makes the server abort the generation. Returns an object that
+    looks like the non-streaming response Maestro already parses.
+    """
+    import json as _json
+    body = dict(prepared)
+    body["stream"] = True
+    body["stream_options"] = {"include_usage": True}
+    limit = int(max_tokens or 0) + 32 if max_tokens else 0
+    content_parts, reasoning_parts = [], []
+    finish_reason = "unknown"
+    usage = {}
+    chunks = 0
+    cut = False
+    with requests.post(
+        f"{_server_url()}/v1/chat/completions",
+        json=body,
+        headers=_api_headers(),
+        timeout=(10, 600),
+        stream=True,
+    ) as resp:
+        resp.raise_for_status()
+        resp.encoding = "utf-8"
+        for line in resp.iter_lines(decode_unicode=True):
+            if not line or not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                obj = _json.loads(data)
+            except ValueError:
+                continue
+            if obj.get("usage"):
+                usage = obj["usage"]
+            for choice in obj.get("choices") or []:
+                delta = choice.get("delta") or {}
+                text = delta.get("content")
+                if text:
+                    content_parts.append(text)
+                    chunks += 1
+                reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                if reasoning:
+                    reasoning_parts.append(reasoning)
+                    chunks += 1
+                if choice.get("finish_reason"):
+                    finish_reason = choice["finish_reason"]
+            if limit and chunks >= limit:
+                cut = True
+                break
+    if cut:
+        finish_reason = "length"
+        print(f"[LLM] Token guard: stopped remote generation after ~{chunks} tokens (limit {max_tokens}); the server ignored max_tokens.")
+        usage = dict(usage or {})
+        usage.setdefault("completion_tokens", chunks)
+    return _LahCappedResponse({
+        "choices": [{
+            "message": {
+                "content": "".join(content_parts),
+                "reasoning_content": "".join(reasoning_parts),
+            },
+            "finish_reason": finish_reason,
+        }],
+        "usage": usage,
+    })
+
+
 def generate(
     prompt: str,
     system_prompt: str = "",
@@ -2738,14 +2847,19 @@ def generate(
         return _generate_anthropic(messages, total_tokens, max(temperature, 0.01), top_p)
 
     try:
-        resp = requests.post(
-            f"{_server_url()}/v1/chat/completions",
-            json=_finalize_payload(payload),
-            headers=_api_headers(),
-            # (connect, read): fail fast if the server socket is gone;
-            # allow a long read for actual generation.
-            timeout=(10, 600),
-        )
+        if _provider == "remote" and os.environ.get("MAESTRO_REMOTE_TOKEN_GUARD", "1") != "0":
+            # Local AI Helper patch: stream and hang up at the token limit,
+            # because Ollama's /v1 endpoint can ignore max_tokens.
+            resp = _lah_capped_remote_completion(_finalize_payload(payload), total_tokens)
+        else:
+            resp = requests.post(
+                f"{_server_url()}/v1/chat/completions",
+                json=_finalize_payload(payload),
+                headers=_api_headers(),
+                # (connect, read): fail fast if the server socket is gone;
+                # allow a long read for actual generation.
+                timeout=(10, 600),
+            )
         resp.raise_for_status()
     except requests.exceptions.RequestException as e:
         # A dead subprocess surfaces here as a ConnectionError; translate it
