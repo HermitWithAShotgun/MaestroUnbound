@@ -1442,6 +1442,7 @@ def _save_pipeline_state_locked(pid: str) -> bool:
             "_director_prompt_user_edited": bool(
                 plan.get("_director_prompt_user_edited")
             ),
+            "negative_prompt": plan.get("negative_prompt", "") or "",
             "_director_vocal_contract": plan.get("_director_vocal_contract"),
             "_director_h3_source_prompt": plan.get("_director_h3_source_prompt"),
             "_director_h3_compiled_prompt": plan.get("_director_h3_compiled_prompt"),
@@ -2032,10 +2033,11 @@ def update_clip_prompt(out_dir: str, pid: str, clip_index: int, update: dict) ->
             raise ValueError("Prompt update must be a JSON object")
         supplied = {key: update[key] for key in (
             "image_prompt", "video_prompt", "window_prompts",
+            "keyframe_prompts", "negative_prompt",
         ) if key in update}
         if not supplied:
             raise ValueError("No prompt field was supplied")
-        for key in ("image_prompt", "video_prompt"):
+        for key in ("image_prompt", "video_prompt", "negative_prompt"):
             if key in supplied and not isinstance(supplied[key], str):
                 raise ValueError(f"{key} must be text")
         if "window_prompts" in supplied and (
@@ -2044,6 +2046,11 @@ def update_clip_prompt(out_dir: str, pid: str, clip_index: int, update: dict) ->
             or not all(isinstance(item, str) for item in supplied["window_prompts"])
         ):
             raise ValueError("window_prompts must be a non-empty list of text prompts")
+        if "keyframe_prompts" in supplied and (
+            not isinstance(supplied["keyframe_prompts"], list)
+            or not all(isinstance(item, str) for item in supplied["keyframe_prompts"])
+        ):
+            raise ValueError("keyframe_prompts must be a list of text prompts")
 
         def apply_update(state):
             clips = state.get("clips", [])
@@ -2483,7 +2490,7 @@ def _rerun_clip_image_impl(out_dir: str, pid: str, clip_index: int, prompt_overr
         "settings_version": 2.52,
         "generation_mode": "image",
         "repeat_generation": 1,
-        "negative_prompt": "",
+        "negative_prompt": _lah_shot_negative_prompt(clip),
         "video_length": 1,
         "activated_loras": image_loras.get("activated_loras", []),
         "loras_multipliers": " ".join(
@@ -3168,7 +3175,7 @@ def _rerun_clip_video_impl(out_dir: str, pid: str, clip_index: int, prompt_overr
         "settings_version": 2.52,
         "generation_mode": "video",
         "repeat_generation": 1,
-        "negative_prompt": "",
+        "negative_prompt": _lah_shot_negative_prompt(clip),
         "activated_loras": video_loras.get("activated_loras", []),
         "loras_multipliers": " ".join(
             m.split(";")[0] for m in (video_loras.get("loras_multipliers", "") or "").split(" ") if m
@@ -5113,6 +5120,8 @@ def start_pipeline(params: dict) -> str:
     params.pop("_director_video_execution_profile", None)
     params.pop("_director_asset_manifest", None)
     params.pop("_director_planning_checkpoint", None)
+    # _lah_: a fresh run must not inherit a previous approval of shot review.
+    params.pop("_lah_shot_review_approved", None)
     _director_apply_omni_drive_audio(params)
     params["_director_shot_image_policy"] = (
         _resolve_fresh_shot_image_policy(params)
@@ -5228,6 +5237,8 @@ def get_pipeline_status(pid: str, out_dir: str) -> Optional[dict]:
             or []
         )
         live["planned_clips"] = copy.deepcopy(planned_clips)
+        videos = live.get("_clip_video_files") or []
+        live["clip_videos"] = list(videos) if isinstance(videos, list) else []
         return live
     saved = load_pipeline_state(out_dir, pid)
     if not saved:
@@ -5297,11 +5308,15 @@ def get_pipeline_status(pid: str, out_dir: str) -> Optional[dict]:
             "video_prompt": clip.get("video_prompt", ""),
             "window_prompts": clip.get("window_prompts", []) or [],
             "keyframe_prompts": clip.get("keyframe_prompts", []) or [],
+            "negative_prompt": clip.get("negative_prompt", "") or "",
             "_director_prompt_user_edited": bool(
                 clip.get("_director_prompt_user_edited")
             ),
             "_director_visual_style": clip.get("_director_visual_style", ""),
         } for clip in clips],
+        "clip_videos": [
+            clip.get("video_filename") or "" for clip in clips
+        ],
         "planned_clips": [
             copy.deepcopy(clip.get("planned_clip"))
             for clip in clips
@@ -5321,17 +5336,282 @@ def get_pipeline_status(pid: str, out_dir: str) -> Optional[dict]:
     }
 
 
+# _lah_ local fix: optional pause after planning so the user can edit the
+# final image and video prompts before any render starts. Default off.
+# The queue cannot wait on a browser, and a prepared Open & Edit revision
+# already carries reviewed text. Prompt polish runs before this pause, so
+# the text on screen is the text generation will use. Edited shots are
+# marked `_director_prompt_user_edited`, which the existing H3 compiler
+# already treats as authoritative and which resume uses to skip polish.
+_LAH_AWAITING_REVIEW = "awaiting_review"
+
+
+def _lah_shot_negative_prompt(plan) -> str:
+    """Per-shot negative text. Empty unless a review edit stored one."""
+    if not isinstance(plan, dict):
+        return ""
+    text = plan.get("negative_prompt")
+    return text.strip() if isinstance(text, str) else ""
+
+
+def _lah_combined_negative_prompt(plans) -> str:
+    """One negative string for a job that renders several shots together."""
+    seen = []
+    for plan in plans or []:
+        text = _lah_shot_negative_prompt(plan)
+        if text and text not in seen:
+            seen.append(text)
+    return ", ".join(seen)
+
+
+def _lah_review_requested(params: dict) -> bool:
+    """True when this run should stop for shot-prompt review."""
+    if not isinstance(params, dict):
+        return False
+    # A held queue runs with nobody watching the chat.
+    if params.get("_director_queue_entry_id"):
+        return False
+    if params.get("_lah_shot_review_approved"):
+        return False
+    return bool(params.get("review_shot_prompts"))
+
+
+def _lah_attach_sung_lyrics(planned_clips, lyrics) -> None:
+    """Copy the words sung inside each shot onto that shot, when timing exists."""
+    if not isinstance(planned_clips, list) or not isinstance(lyrics, list):
+        return
+    for clip in planned_clips:
+        if not isinstance(clip, dict):
+            continue
+        existing = clip.get("sung_lyrics")
+        if isinstance(existing, str) and existing.strip():
+            continue
+        try:
+            start = float(clip.get("start") or 0)
+            end = float(clip.get("end") or 0)
+        except (TypeError, ValueError):
+            continue
+        if end <= start:
+            continue
+        parts = []
+        for line in lyrics:
+            if not isinstance(line, dict):
+                continue
+            text = str(line.get("text") or "").strip()
+            if not text:
+                continue
+            try:
+                line_start = float(line.get("start") or 0)
+                line_end = float(line.get("end") or 0)
+            except (TypeError, ValueError):
+                continue
+            if line_start < end and line_end > start:
+                parts.append(text)
+        if parts:
+            clip["sung_lyrics"] = " ".join(parts)
+
+
+def _lah_prompt_text(item) -> str:
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict):
+        return str(item.get("prompt") or item.get("image_prompt") or "")
+    return "" if item is None else str(item)
+
+
+def _lah_string_list(value):
+    if not isinstance(value, list):
+        return None
+    cleaned = []
+    for item in value:
+        if isinstance(item, str):
+            cleaned.append(item)
+        else:
+            return None
+    return cleaned
+
+
+def _lah_apply_reviewed_shot_prompts(clip_plans, updates) -> int:
+    """Merge reviewed text onto saved plans. Returns how many shots changed.
+
+    Untouched contract fields stay in place. Only a shot whose image, video,
+    window, keyframe, or negative text actually changed is marked user-edited,
+    so a later H3 compile will not put the old wording back.
+    """
+    if not isinstance(clip_plans, list) or not isinstance(updates, list):
+        return 0
+    changed_count = 0
+    for index, plan in enumerate(clip_plans):
+        if index >= len(updates) or not isinstance(plan, dict):
+            continue
+        incoming = updates[index]
+        if not isinstance(incoming, dict):
+            continue
+        text_changed = False
+        video_changed = False
+        for field in ("image_prompt", "video_prompt", "negative_prompt"):
+            if field not in incoming or not isinstance(incoming[field], str):
+                continue
+            if incoming[field] == str(plan.get(field) or ""):
+                continue
+            plan[field] = incoming[field]
+            text_changed = True
+            if field == "video_prompt":
+                video_changed = True
+        incoming_windows = _lah_string_list(incoming.get("window_prompts")) if "window_prompts" in incoming else None
+        if incoming_windows is not None:
+            existing_windows = [
+                _lah_prompt_text(item) for item in (plan.get("window_prompts") or [])
+            ]
+            if incoming_windows != existing_windows:
+                plan["window_prompts"] = incoming_windows
+                plan["video_prompt"] = "\n".join(incoming_windows)
+                text_changed = True
+                video_changed = True
+        incoming_keyframes = _lah_string_list(incoming.get("keyframe_prompts")) if "keyframe_prompts" in incoming else None
+        if incoming_keyframes is not None:
+            existing_keyframes = [
+                _lah_prompt_text(item) for item in (plan.get("keyframe_prompts") or [])
+            ]
+            if incoming_keyframes != existing_keyframes:
+                plan["keyframe_prompts"] = incoming_keyframes
+                text_changed = True
+        windows = plan.get("window_prompts") or []
+        if (
+            video_changed
+            and isinstance(windows, list)
+            and len(windows) == 1
+            and "window_prompts" not in incoming
+        ):
+            plan["window_prompts"] = [str(plan.get("video_prompt") or "")]
+        if not text_changed:
+            continue
+        changed_count += 1
+        if video_changed:
+            # Same contract as the Dashboard prompt save: the edited sentence
+            # replaces the compiled source, and stale speech beats must not
+            # be written back over it. Image-only edits stay on image_prompt
+            # and do not flip this flag, so the video compiler is unchanged.
+            plan["_director_h3_source_prompt"] = plan.get("video_prompt") or ""
+            plan["_director_h3_compiled_prompt"] = ""
+            plan["_director_dialogue_beats"] = []
+            plan["_director_prompt_user_edited"] = True
+    return changed_count
+
+
+def _lah_pause_for_shot_review(
+    pid: str,
+    params: dict,
+    clip_plans: list,
+    planned_clips: list,
+    *,
+    prepared_revision: bool,
+) -> tuple:
+    """Pause after the final prompts are saved, until the user approves.
+
+    Returns the plans and params to keep using. Callers must stop when the
+    pipeline was cancelled during the pause.
+    """
+    prepared = params.get("prepared_clip_plans") if isinstance(params, dict) else None
+    if (
+        prepared_revision
+        or (isinstance(prepared, list) and bool(prepared))
+        or not isinstance(params, dict)
+        or not params.get("auto_mode", True)
+        or not _lah_review_requested(params)
+    ):
+        return clip_plans, params
+    current = _pipelines.get(pid)
+    if not current or current.get("status") == "cancelled":
+        return clip_plans, params
+    _lah_attach_sung_lyrics(planned_clips, params.get("lyrics"))
+    _update_pipeline(
+        pid,
+        status="paused",
+        phase=_LAH_AWAITING_REVIEW,
+        pause_reason=_LAH_AWAITING_REVIEW,
+        clip_plans=clip_plans,
+        _planned_clips=planned_clips,
+        progress={
+            "current": 1,
+            "total": 3,
+            "message": "Review shot prompts before rendering",
+            "step": 0,
+            "total_steps": 0,
+        },
+    )
+    _save_pipeline_state(pid)
+    print(
+        f"[Pipeline {pid}] Awaiting shot-prompt review "
+        f"({len(clip_plans)} shot(s))"
+    )
+    _wait_for_resume(pid)
+    current = _pipelines.get(pid) or {}
+    if not current or current.get("status") == "cancelled":
+        return current.get("clip_plans") or clip_plans, current.get("params") or params
+    print(f"[Pipeline {pid}] Shot-prompt review approved")
+    return current.get("clip_plans") or clip_plans, current.get("params") or params
+
+
+def _lah_approve_saved_shot_review(out_dir: str, pid: str) -> bool:
+    """Mark a finished or cancelled run's review done so Resume renders.
+
+    A live pause uses continue_pipeline instead. This is for editing prompts
+    on a stopped run and then rendering the shots that do not exist yet.
+    """
+    if not _claim_pipeline_operation(pid):
+        raise PipelineBusyError(
+            "Pipeline is still active; approve it from the review screen."
+        )
+    try:
+        def apply(state):
+            saved_params = state.get("_params_snapshot")
+            if not isinstance(saved_params, dict):
+                raise ValueError("This run has no saved settings to resume")
+            saved_params["_lah_shot_review_approved"] = True
+
+        with _pipeline_file_lock:
+            return _update_saved_pipeline_locked(out_dir, pid, apply) is not None
+    finally:
+        _release_pipeline_operation(pid)
+
+
 def continue_pipeline(pid: str, updates: Optional[dict] = None):
     """Resume a paused pipeline, optionally with updated clip_plans."""
+    review_pause = False
     with _pipeline_lock:
         p = _pipelines.get(pid)
         if not p or p["status"] != "paused":
             return False
-        if updates:
-            if "clip_plans" in updates:
+        if updates and "clip_plans" in updates:
+            if p.get("pause_reason") == _LAH_AWAITING_REVIEW:
+                _lah_apply_reviewed_shot_prompts(
+                    p.get("clip_plans") or [],
+                    updates.get("clip_plans"),
+                )
+            else:
                 p["clip_plans"] = updates["clip_plans"]
+        if p.get("pause_reason") == _LAH_AWAITING_REVIEW:
+            saved_params = p.get("params")
+            if isinstance(saved_params, dict):
+                saved_params["_lah_shot_review_approved"] = True
+            review_pause = True
+        if not review_pause:
+            p["status"] = "running"
+            p["pause_reason"] = None
+            return True
+    # Write the edited prompts while the run is still paused. A crash in the
+    # next step then resumes from this file instead of the pre-edit plan.
+    _save_pipeline_state(pid)
+    with _pipeline_lock:
+        p = _pipelines.get(pid)
+        if not p or p["status"] != "paused":
+            return False
         p["status"] = "running"
         p["pause_reason"] = None
+        progress = dict(p.get("progress") or {})
+        progress["message"] = "Starting render..."
+        p["progress"] = progress
     return True
 
 
@@ -5476,6 +5756,7 @@ def _resume_pipeline_reserved(pid: str, out_dir: str) -> tuple[bool, str]:
         "_director_prompt_user_edited": bool(
             c.get("_director_prompt_user_edited")
         ),
+        "negative_prompt": c.get("negative_prompt", "") or "",
         "_director_vocal_contract": c.get("_director_vocal_contract"),
         "_director_h3_source_prompt": c.get("_director_h3_source_prompt"),
         "_director_h3_compiled_prompt": c.get("_director_h3_compiled_prompt"),
@@ -5922,6 +6203,19 @@ def _run_pipeline(pid: str, resume: bool = False):
 
         # Check cancellation
         if _pipelines[pid]["status"] == "cancelled":
+            return
+
+        # _lah_ local fix: when the user asked to review shot prompts, stop
+        # here — after polish and the final prompt compile, before any image
+        # or video job. Approve & render continues with the edited text.
+        clip_plans, params = _lah_pause_for_shot_review(
+            pid,
+            params,
+            clip_plans,
+            planned_clips,
+            prepared_revision=bool(prepared_plans),
+        )
+        if not _pipelines.get(pid) or _pipelines[pid].get("status") == "cancelled":
             return
 
         # In non-auto mode, pause for user review after planning
@@ -7100,6 +7394,7 @@ def _run_image_generation(pid: str, params: dict, clip_plans: list[dict], out_di
         source_ref: str,
         include_extra_refs: bool = True,
         supplemental_refs: Optional[list[str]] = None,
+        negative_prompt: str = "",
     ) -> str:
         """Generate a single image using source_ref + optional extra refs."""
         nonlocal image_count
@@ -7144,7 +7439,7 @@ def _run_image_generation(pid: str, params: dict, clip_plans: list[dict], out_di
             "settings_version": 2.52,
             "generation_mode": "image",
             "repeat_generation": 1,
-            "negative_prompt": "",
+            "negative_prompt": negative_prompt if isinstance(negative_prompt, str) else "",
             "video_length": 1,
             "activated_loras": image_loras.get("activated_loras", []),
             "loras_multipliers": image_loras.get("loras_multipliers", ""),
@@ -7280,10 +7575,16 @@ def _run_image_generation(pid: str, params: dict, clip_plans: list[dict], out_di
                 # We temporarily prepend the original ref to extra_refs so the model sees both.
                 saved_extras = extra_refs[:]
                 extra_refs.insert(0, ref_image_path)
-                start_img = _gen_image(prompt, source_ref, include_extra_refs=True)
+                start_img = _gen_image(
+                    prompt, source_ref, include_extra_refs=True,
+                    negative_prompt=_lah_shot_negative_prompt(plan),
+                )
                 extra_refs[:] = saved_extras  # restore
             else:
-                start_img = _gen_image(prompt, ref_image_path)
+                start_img = _gen_image(
+                    prompt, ref_image_path,
+                    negative_prompt=_lah_shot_negative_prompt(plan),
+                )
             clip_images.append(start_img)
         except _GenerationTimeoutError:
             raise
@@ -7332,7 +7633,10 @@ def _run_image_generation(pid: str, params: dict, clip_plans: list[dict], out_di
                 print(f"[Pipeline {pid}] Shot {i+1} keyframe {ki+1}: chain_ref='{os.path.basename(chain_ref)}', prompt='{str(kf_prompt)[:60]}...'")
 
                 try:
-                    kf_img = _gen_image(kf_prompt, chain_ref)
+                    kf_img = _gen_image(
+                        kf_prompt, chain_ref,
+                        negative_prompt=_lah_shot_negative_prompt(plan),
+                    )
                     shot_keyframes.append(kf_img)
                     # Chain: next keyframe edits from this one
                     if kf_img:
@@ -8111,7 +8415,7 @@ def _run_video_generation(pid: str, params: dict, clip_plans: list[dict],
             "settings_version": 2.52,
             "generation_mode": "video",
             "repeat_generation": 1,
-            "negative_prompt": "",
+            "negative_prompt": _lah_combined_negative_prompt(clip_plans),
             "self_refiner_setting": self_refiner,
             "_director_pipeline_id": pid,
             **lora_params,
@@ -8278,7 +8582,7 @@ def _run_video_generation(pid: str, params: dict, clip_plans: list[dict],
             "settings_version": 2.52,
             "generation_mode": "video",
             "repeat_generation": 1,
-            "negative_prompt": "",
+            "negative_prompt": _lah_combined_negative_prompt(clip_plans),
             "self_refiner_setting": self_refiner,
             "_director_pipeline_id": pid,
             **lora_params,

@@ -1786,6 +1786,8 @@ export interface PlannedClip extends SuggestedClip {
   music_timing_version?: number
   percussion_activity?: 'active' | 'quiet' | 'unknown'
   music_cues?: AudioAnalysisResult['music_cues']
+  /** Words sung during this shot, when lyric timing is available. */
+  sung_lyrics?: string
 }
 
 export interface SpeakerMapping {
@@ -1799,6 +1801,7 @@ export interface ClipPlan {
   image_prompt: string
   window_prompts?: string[]
   keyframe_prompts?: string[]
+  negative_prompt?: string
   window_count?: number
   visual_changes?: unknown[]
   image_source?: string

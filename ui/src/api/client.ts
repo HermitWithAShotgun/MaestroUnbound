@@ -915,7 +915,7 @@ export async function fetchGroupClips(groupId: string, workspace?: string): Prom
 export interface PipelineStatus {
   id: string
   status: 'running' | 'paused' | 'completed' | 'failed' | 'cancelled'
-  phase: 'resuming' | 'planning' | 'polishing_prompts' | 'generating_images' | 'preparing_video' | 'generating_video' | 'post_processing' | 'completed' | 'failed' | 'cancelled'
+  phase: 'resuming' | 'planning' | 'polishing_prompts' | 'awaiting_review' | 'generating_images' | 'preparing_video' | 'generating_video' | 'post_processing' | 'completed' | 'failed' | 'cancelled'
   auto_mode: boolean
   progress: {
     current: number
@@ -941,7 +941,15 @@ export interface PipelineStatus {
       seconds: number | null
     }>
   }
-  clip_plans: Array<{ video_prompt: string; image_prompt: string }>
+  clip_plans: Array<{
+    video_prompt: string
+    image_prompt: string
+    window_prompts?: string[]
+    keyframe_prompts?: string[]
+    negative_prompt?: string
+  }>
+  /** Per-shot video filenames. An empty string means that shot has not rendered. */
+  clip_videos?: string[]
   /** Model-adapted native timeline. This can contain more, shorter clips than
    *  the initial music-analysis timeline (for example MiniMax H3's 14.4s cap). */
   planned_clips?: import('../types').PlannedClip[]
@@ -983,7 +991,7 @@ export async function fetchPipelineStatus(pid: string): Promise<PipelineStatus> 
   return res.json()
 }
 
-export async function continuePipeline(pid: string, updates?: { clip_plans?: Array<{ video_prompt: string; image_prompt: string }> }): Promise<void> {
+export async function continuePipeline(pid: string, updates?: { clip_plans?: Array<Record<string, unknown>> }): Promise<void> {
   const res = await fetch(`${BASE}/api/v1/director/pipeline/${encodeURIComponent(pid)}/continue`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1078,6 +1086,16 @@ export async function reorderDirectorQueue(
   })
   if (!res.ok) throw new Error('Failed to reorder Director queue')
   return res.json()
+}
+
+export async function approveShotReview(pid: string): Promise<void> {
+  const res = await fetch(`${BASE}/api/v1/director/pipeline/${encodeURIComponent(pid)}/shot-review/approve`, {
+    method: 'POST',
+  })
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({ detail: 'Could not save the review' }))
+    throw new Error(body.detail || body.error || 'Could not save the review')
+  }
 }
 
 export async function resumePipeline(pid: string): Promise<void> {
@@ -1205,6 +1223,8 @@ export async function updateClipPrompt(pid: string, clipIndex: number, update: {
   image_prompt?: string
   video_prompt?: string
   window_prompts?: string[]
+  keyframe_prompts?: string[]
+  negative_prompt?: string
 }): Promise<void> {
   const res = await fetch(`${BASE}/api/v1/director/pipelines/${encodeURIComponent(pid)}/clips/${clipIndex}/prompt`, {
     method: 'PUT',

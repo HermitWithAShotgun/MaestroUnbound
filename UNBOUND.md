@@ -45,6 +45,18 @@ The saved planning checkpoint stores a copy of the contract, but a Retry does no
 - With a reference image, `build_character_rules_block` normally loads `character_identification_rules.md`. That guide bans naming garments because it assumes every later shot still sees the photo. LTX 2.5 uses the reference for the first character image and then follows the text, so hair, clothes, accessories, and implants drift. By default the reference path now keeps the photo for identity (face, build, age, gender) and requires one canonical head-to-toe wording copied into every video prompt where that character appears. A real story costume change is written out in full and then becomes the new wording. H3 name-preserving rules are unchanged. `MAESTRO_CANONICAL_WARDROBE=0` loads the upstream guide again, including its garment ban. Read on each call.
 - Image-edit guides such as `flux_image_edit_pass2.md` still tell the image model not to name garments inside an `image_prompt` that edits the reference. Those guides are left alone. The character block tells the planner that the video prompt must repeat the canonical wording anyway.
 
+### Review shot prompts before rendering (`app/services/director_pipeline.py`, `ui/src`)
+
+In the Director setup, under Workflow, there is a checkbox: **Review shot prompts before rendering**. It is off until you turn it on, and the browser remembers that choice. With it off, a run still goes from planning straight into pictures and video.
+
+With it on, and with Auto on, the run writes and polishes every shot, saves that plan, then stops in **Review shot prompts**. Each shot shows its number, time range, the sung line when the song has timed lyrics, and the text that will actually be sent: the image prompt (when this model makes a start picture), any keyframe prompts, the video prompt (or each video part, when a shot has more than one), and a negative prompt only when that shot already has one. **Approve & render** continues from that pause. **Cancel** stops the run and leaves the song, pictures, and settings in place.
+
+Edits are written into the saved pipeline before rendering starts, so a crash or Resume uses the edited wording. Prompt polish runs before the pause, so the text on screen is the polished text. After you change a shot's video wording, that shot is marked as edited and a later model compile uses your sentence instead of rewriting it. Image-only edits stay on the image prompt. Projects sitting in the queue still render on their own, because nothing is watching the chat. Turning Auto off still uses the step-by-step review that was already there; the new pause is the one inside an automatic run.
+
+If a run is cancelled or fails before every shot has a video, the error offers **Review prompts for shots that have not rendered**. Shots that already have a video stay locked. Approve saves those prompts and resumes. The same error also offers **Edit the description and try again**, which returns to the description and keeps the uploaded song, reference picture, and settings.
+
+No environment switch. The checkbox is the switch, and it defaults to off.
+
 ### Stable Director seed (`app/services/director_pipeline.py`)
 
 - Image generation, video generation, and clip image/video reruns call `_director_stable_seed` instead of a literal `-1`. An explicit `params` seed of `0` or greater is kept. Otherwise the seed is a stable hash of the pipeline id, so shots in one run share a noise base and a rerun of that pipeline repeats it. `MAESTRO_STABLE_SEED=0` restores `-1` on every call, including when `params` already contain a seed. Read on each call.
@@ -83,6 +95,7 @@ python -m py_compile app/services/llm_service.py \
   app/services/director/policies.py \
   app/services/director_pipeline.py
 python tests/test_unbound_local_fixes.py
+python tests/test_unbound_shot_review.py
 python tests/test_director_lyrics_context.py
 ```
 
