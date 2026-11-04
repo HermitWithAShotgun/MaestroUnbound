@@ -57,6 +57,12 @@ If a run is cancelled or fails before every shot has a video, the error offers *
 
 No environment switch. The checkbox is the switch, and it defaults to off.
 
+### Edit setup and re-plan (`ui/src`)
+
+After a Director run finishes, the review screen has **Edit setup & re-plan**. The same button is there after Dashboard **Open & Edit**. It is hidden while a render or the queue is still working.
+
+It uses the same return-to-setup action as **Edit the description and try again**. The song, its analysis, the description, reference pictures, character and location pictures, H3 Omni references, models, LoRAs, and Director settings stay. That includes resolution, aspect, seamless, shot-image guidance, the review-prompts checkbox, clip length, and the H3 switches. The written shot prompts and their pictures are cleared in the chat only, and the setup form is unlocked so the models can be changed. The finished video stays in the gallery. The next Generate starts a new run and does not delete the previous one. A project opened from the Dashboard keeps using the saved song path, so the empty placeholder file is not uploaded again.
+
 ### Stable Director seed (`app/services/director_pipeline.py`)
 
 - Image generation, video generation, and clip image/video reruns call `_director_stable_seed` instead of a literal `-1`. An explicit `params` seed of `0` or greater is kept. Otherwise the seed is a stable hash of the pipeline id, so shots in one run share a noise base and a rerun of that pipeline repeats it. `MAESTRO_STABLE_SEED=0` restores `-1` on every call, including when `params` already contain a seed. Read on each call.
@@ -97,6 +103,7 @@ python -m py_compile app/services/llm_service.py \
 python tests/test_unbound_local_fixes.py
 python tests/test_unbound_shot_review.py
 python tests/test_director_lyrics_context.py
+node tests/ui/director_replan.cjs
 ```
 
 Optional: `git fetch upstream dev && git push origin FETCH_HEAD:upstream-dev` to refresh the `upstream-dev` branch. Do not merge `dev` into `main` unless you mean to.

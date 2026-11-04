@@ -12114,6 +12114,9 @@ export const useStore = create<AppState>((set, get) => ({
   },
 
   directorReviseBrief: () => {
+    // Shared by "Edit the description and try again" and "Edit setup & re-plan".
+    // Only the in-memory shot plan is dropped. The saved pipeline, its video,
+    // the song path, references, and Director settings stay where they are.
     _directorPipelinePollToken += 1
     set({
       directorStep: 'style',
