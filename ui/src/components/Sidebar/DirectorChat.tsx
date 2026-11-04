@@ -4,7 +4,7 @@ import { DirectorGpuClipLimit } from './DirectorGpuClipLimit'
 import { useState, useCallback, useRef, useMemo, useEffect } from 'react'
 import { Upload, Loader2, Music, RotateCcw, Check, X, ChevronRight, ChevronDown, ImageIcon, Play, Film, Mic, Sparkles, Send, Users, FileText, ListVideo } from 'lucide-react'
 import { DEFAULT_DIRECTOR_VIDEO_MODEL, useStore, directorModelUsesFixedMediaStrength, getFamiliesForMode, getModelsForFamily, resolveResolution } from '../../stores/useStore'
-import { fetchModelOptions, getFileUrl } from '../../api/client'
+import { approveShotReview, fetchModelOptions, getFileUrl, updateClipPrompt } from '../../api/client'
 import { DirectorLoraSelector } from '../SettingsDrawer/DirectorLoraSelector'
 import { DirectorSongSetup } from './DirectorSongSetup'
 import { DirectorH3Optimizations } from './DirectorH3Optimizations'
@@ -522,6 +522,7 @@ export function DirectorChat() {
   const directorGenerate = useStore(s => s.directorGenerate)
   const editClipPlan = useStore(s => s.directorEditClipPlan)
   const reset = useStore(s => s.directorReset)
+  const reviseBrief = useStore(s => s.directorReviseBrief)
   const speakers = useStore(s => s.directorSpeakers)
   const speakerMappings = useStore(s => s.directorSpeakerMappings)
   const setSpeakerMapping = useStore(s => s.directorSetSpeakerMapping)
@@ -581,6 +582,7 @@ export function DirectorChat() {
   const [chatInput, setChatInput] = useState('')
   const [draftQueuePending, setDraftQueuePending] = useState(false)
   const [draftQueueConfirmation, setDraftQueueConfirmation] = useState<string | null>(null)
+  const [reopenShotReview, setReopenShotReview] = useState(false)
 
   // Sync chatInput with store's sceneDescription when entering style step
   useEffect(() => {
@@ -689,10 +691,13 @@ export function DirectorChat() {
       return
     }
 
-    if (['plan', 'review', 'generate_images', 'plan_video', 'review_video'].includes(step)) {
+    const showingShotReview = reopenShotReview
+      || pipelineStatus?.pause_reason === 'awaiting_review'
+      || pipelineStatus?.phase === 'awaiting_review'
+    if (showingShotReview || ['plan', 'review', 'generate_images', 'plan_video', 'review_video'].includes(step)) {
       messages.scrollTo({ top: messages.scrollHeight, left: 0, behavior: 'smooth' })
     }
-  }, [step, loading, loadingMessage, error, clipPlans.length, clipImages.length, skill])
+  }, [step, loading, loadingMessage, error, clipPlans.length, clipImages.length, skill, reopenShotReview, pipelineStatus?.pause_reason, pipelineStatus?.phase])
 
   const handleChatSubmit = () => {
     // Music Video "Generate a track": the chat is the song description, and
@@ -1046,8 +1051,30 @@ export function DirectorChat() {
 
         {/* Error */}
         {error && (
-          <div className="text-[11px] text-red-400 bg-red-500/10 rounded px-2 py-1.5 border border-red-500/20">
-            {error}
+          <div className="text-[11px] text-red-400 bg-red-500/10 rounded px-2 py-1.5 border border-red-500/20 space-y-2">
+            <div>{error}</div>
+            {!pipelineActive && (sceneDescription || audioFile) && step !== 'upload' && step !== 'analyze' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setChatInput(sceneDescription)
+                  setReopenShotReview(false)
+                  reviseBrief()
+                }}
+                className="block text-left text-[11px] text-text-secondary underline decoration-border underline-offset-2 hover:text-text-primary"
+              >
+                Edit the description and try again
+              </button>
+            )}
+            {!pipelineActive && clipPlans.length > 0 && clipPlans.some((_, index) => !shotHasRenderedVideo(pipelineStatus, index)) && (
+              <button
+                type="button"
+                onClick={() => setReopenShotReview(true)}
+                className="block text-left text-[11px] text-text-secondary underline decoration-border underline-offset-2 hover:text-text-primary"
+              >
+                Review prompts for shots that have not rendered
+              </button>
+            )}
           </div>
         )}
 
@@ -1175,6 +1202,18 @@ export function DirectorChat() {
         {/* Completed planning streams stay in the chat history */}
         {(pastStep('plan') || (atStep('plan') && !loading)) && (
           <LlmLogStage stage="plan" label={isShortFilm ? 'Scene planning' : usesShotImages ? 'Image and video prompts' : 'Video planning'} />
+        )}
+
+        {(pipelineStatus?.status === 'paused' && pipelineStatus.pause_reason === 'awaiting_review'
+          || ((pipelineStatus?.status === 'failed' || pipelineStatus?.status === 'cancelled') && pipelineStatus.phase === 'awaiting_review')
+          || reopenShotReview) && (
+          <SystemBubble>
+            <ShotPromptReview
+              usesShotImages={usesShotImages}
+              isShortFilm={isShortFilm}
+              onClose={() => setReopenShotReview(false)}
+            />
+          </SystemBubble>
         )}
 
         {/* Review step (image prompts) */}
@@ -1571,6 +1610,7 @@ function DirectorSetupPanel({ locked }: { locked: boolean }) {
             <span className={`text-[10px] ${autoMode ? 'text-red-400' : 'text-text-secondary'}`}>Auto</span>
           </label>
         </div>
+        <ReviewShotPromptsToggle disabled={locked} />
       </div>
 
       <div className="pt-2 border-t border-border/50 space-y-1.5">
@@ -3091,6 +3131,315 @@ function StyleForm({
             ? 'Type your story description in the input below and press send.'
             : 'Type your scene description in the input below and press send.'}
       </p>
+    </div>
+  )
+}
+
+function shotHasRenderedVideo(
+  status: { clip_videos?: string[] } | null,
+  index: number,
+): boolean {
+  const name = status?.clip_videos?.[index]
+  return typeof name === 'string' && name.length > 0
+}
+
+function ReviewShotPromptsToggle({ disabled }: { disabled: boolean }) {
+  const enabled = useStore(s => s.directorReviewShotPrompts)
+  const setEnabled = useStore(s => s.setDirectorReviewShotPrompts)
+  return (
+    <label
+      className={`flex items-start gap-1.5 select-none ${disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'}`}
+      title="After the prompts are written, stop so you can read and edit them before any pictures or video are made. The choice is remembered. Projects waiting in the queue still render on their own."
+    >
+      <input
+        type="checkbox"
+        checked={enabled}
+        disabled={disabled}
+        onChange={event => setEnabled(event.target.checked)}
+        data-testid="director-review-shot-prompts"
+        className="accent-accent-blue w-3 h-3 mt-0.5"
+      />
+      <span className="text-[10px] text-text-secondary leading-snug">
+        Review shot prompts before rendering
+      </span>
+    </label>
+  )
+}
+
+function sungWordsForShot(
+  clip: { start: number; end: number; sung_lyrics?: string } | undefined,
+  lyrics: { start: number; end: number; text: string }[] | null | undefined,
+): string {
+  if (clip?.sung_lyrics?.trim()) return clip.sung_lyrics.trim()
+  if (!clip || !lyrics?.length) return ''
+  return lyrics
+    .filter(line => line.text && line.start < clip.end && line.end > clip.start)
+    .map(line => line.text.trim())
+    .filter(Boolean)
+    .join(' ')
+}
+
+function promptList(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  return value.map(item => {
+    if (typeof item === 'string') return item
+    if (item && typeof item === 'object' && 'prompt' in item) {
+      return String((item as { prompt?: unknown }).prompt || '')
+    }
+    return ''
+  })
+}
+
+type ShotReviewDraft = {
+  imagePrompt: string
+  videoPrompt: string
+  windows: string[]
+  keyframes: string[]
+  negativePrompt: string
+  showImage: boolean
+  showKeyframes: boolean
+  showNegative: boolean
+  videoLocked: boolean
+  imageLocked: boolean
+}
+
+function ShotPromptReview({
+  usesShotImages, isShortFilm, onClose,
+}: {
+  usesShotImages: boolean
+  isShortFilm?: boolean
+  onClose: () => void
+}) {
+  const plans = useStore(s => s.directorClipPlans)
+  const plannedClips = useStore(s => s.directorPlannedClips)
+  const analysis = useStore(s => s.directorAnalysis)
+  const pipelineStatus = useStore(s => s.pipelineStatus)
+  const continuePipeline = useStore(s => s.continuePipeline)
+  const stopPipeline = useStore(s => s.stopPipeline)
+  const resumePipeline = useStore(s => s.resumePipeline)
+  const [drafts, setDrafts] = useState<ShotReviewDraft[] | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [localError, setLocalError] = useState<string | null>(null)
+  const live = pipelineStatus?.status === 'paused' && pipelineStatus.pause_reason === 'awaiting_review'
+
+  useEffect(() => {
+    if (drafts || plans.length === 0) return
+    setDrafts(plans.map((plan, index) => {
+      const windows = promptList(plan.window_prompts)
+      const keyframes = promptList(plan.keyframe_prompts)
+      const rendered = shotHasRenderedVideo(pipelineStatus, index)
+      const hasImage = Boolean(pipelineStatus?.clip_images?.[index])
+      return {
+        imagePrompt: plan.image_prompt || '',
+        videoPrompt: plan.video_prompt || '',
+        windows,
+        keyframes,
+        negativePrompt: plan.negative_prompt || '',
+        showImage: usesShotImages && (Boolean(plan.image_prompt) || usesShotImages),
+        showKeyframes: usesShotImages && keyframes.length > 0,
+        showNegative: Boolean(plan.negative_prompt?.trim()),
+        videoLocked: !live && rendered,
+        imageLocked: !live && (rendered || hasImage),
+      }
+    }))
+  }, [drafts, live, pipelineStatus, plans, usesShotImages])
+
+  const updateDraft = (index: number, patch: Partial<ShotReviewDraft>) => {
+    setDrafts(current => current?.map((draft, draftIndex) => (
+      draftIndex === index ? { ...draft, ...patch } : draft
+    )) || current)
+  }
+
+  const approve = async () => {
+    if (!drafts || busy) return
+    setBusy(true)
+    setLocalError(null)
+    try {
+      if (live) {
+        await continuePipeline({
+          clip_plans: drafts.map(draft => {
+            const payload: Record<string, unknown> = {}
+            if (draft.showImage) payload.image_prompt = draft.imagePrompt
+            if (draft.windows.length > 1) payload.window_prompts = draft.windows
+            else payload.video_prompt = draft.videoPrompt
+            if (draft.showKeyframes) payload.keyframe_prompts = draft.keyframes
+            if (draft.showNegative) payload.negative_prompt = draft.negativePrompt
+            return payload
+          }),
+        })
+        return
+      }
+      const pid = useStore.getState().pipelineId
+      if (!pid) throw new Error('This run is no longer open.')
+      for (let index = 0; index < drafts.length; index += 1) {
+        const draft = drafts[index]
+        const plan = plans[index]
+        if (!plan || (draft.videoLocked && draft.imageLocked)) continue
+        const update: {
+          image_prompt?: string
+          video_prompt?: string
+          window_prompts?: string[]
+          keyframe_prompts?: string[]
+          negative_prompt?: string
+        } = {}
+        if (draft.showImage && !draft.imageLocked && draft.imagePrompt !== (plan.image_prompt || '')) {
+          update.image_prompt = draft.imagePrompt
+        }
+        if (!draft.videoLocked) {
+          if (draft.windows.length > 1) {
+            const previous = promptList(plan.window_prompts)
+            if (previous.join('\n') !== draft.windows.join('\n')) update.window_prompts = draft.windows
+          } else if (draft.videoPrompt !== (plan.video_prompt || '')) {
+            update.video_prompt = draft.videoPrompt
+          }
+          if (draft.showKeyframes && draft.keyframes.join('\n') !== promptList(plan.keyframe_prompts).join('\n')) {
+            update.keyframe_prompts = draft.keyframes
+          }
+        }
+        if (draft.showNegative && draft.negativePrompt !== (plan.negative_prompt || '')) {
+          update.negative_prompt = draft.negativePrompt
+        }
+        if (Object.keys(update).length > 0) await updateClipPrompt(pid, index, update)
+      }
+      await approveShotReview(pid)
+      await resumePipeline(pid)
+    } catch (error) {
+      setLocalError(error instanceof Error ? error.message : 'Could not start the render')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="space-y-2" data-testid="director-shot-review">
+      <div>
+        <label className="text-[11px] text-text-muted uppercase tracking-wider block">
+          Review shot prompts
+        </label>
+        <p className="text-[10px] text-text-muted mt-1 leading-snug">
+          These are the words that will be sent to the image and video models. Change anything you want, then approve. Nothing is rendered until you do.
+        </p>
+      </div>
+      {localError && (
+        <div className="text-[11px] text-red-400 bg-red-500/10 rounded px-2 py-1.5">{localError}</div>
+      )}
+      {!drafts && (
+        <div className="flex items-center gap-2 py-1">
+          <Loader2 size={14} className="animate-spin text-accent-blue" />
+          <span className="text-[11px] text-text-muted">Loading shots...</span>
+        </div>
+      )}
+      <div className="space-y-2">
+        {(drafts || []).map((draft, index) => {
+          const clip = plannedClips[index]
+          const sung = sungWordsForShot(clip, analysis?.lyrics)
+          const noun = isShortFilm ? 'Shot' : 'Clip'
+          return (
+            <div key={index} className="bg-bg-tertiary rounded-lg p-2 space-y-1.5">
+              <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-text-muted">
+                <span className="font-medium text-text-secondary">{noun} {index + 1}</span>
+                {clip && <span>{formatTime(clip.start)}–{formatTime(clip.end)}</span>}
+                {(draft.videoLocked || draft.imageLocked) && (
+                  <span className="text-text-muted">Already rendered</span>
+                )}
+              </div>
+              {sung && (
+                <p className="text-[10px] text-text-secondary leading-snug">
+                  <span className="text-text-muted">Sung lyrics: </span>{sung}
+                </p>
+              )}
+              {draft.showImage && (
+                <label className="block space-y-1">
+                  <span className="text-[10px] text-text-muted">Image prompt</span>
+                  <AutoResizeTextarea
+                    value={draft.imagePrompt}
+                    onChange={event => updateDraft(index, { imagePrompt: event.target.value })}
+                    rows={3}
+                    disabled={busy || draft.imageLocked}
+                    className="w-full bg-bg-secondary border border-border rounded px-2 py-1.5 text-xs text-text-primary resize-none focus:outline-none focus:border-accent-blue transition-colors disabled:opacity-60"
+                  />
+                </label>
+              )}
+              {draft.showKeyframes && draft.keyframes.map((keyframe, keyframeIndex) => (
+                <label key={keyframeIndex} className="block space-y-1">
+                  <span className="text-[10px] text-text-muted">Keyframe prompt {keyframeIndex + 1} (extra picture)</span>
+                  <AutoResizeTextarea
+                    value={keyframe}
+                    onChange={event => {
+                      const keyframes = draft.keyframes.slice()
+                      keyframes[keyframeIndex] = event.target.value
+                      updateDraft(index, { keyframes })
+                    }}
+                    rows={2}
+                    disabled={busy || draft.imageLocked}
+                    className="w-full bg-bg-secondary border border-border rounded px-2 py-1.5 text-xs text-text-primary resize-none focus:outline-none focus:border-accent-blue transition-colors disabled:opacity-60"
+                  />
+                </label>
+              ))}
+              {draft.windows.length > 1 ? draft.windows.map((windowPrompt, windowIndex) => (
+                <label key={windowIndex} className="block space-y-1">
+                  <span className="text-[10px] text-text-muted">Video prompt, part {windowIndex + 1}</span>
+                  <AutoResizeTextarea
+                    value={windowPrompt}
+                    onChange={event => {
+                      const windows = draft.windows.slice()
+                      windows[windowIndex] = event.target.value
+                      updateDraft(index, { windows, videoPrompt: windows.join('\n') })
+                    }}
+                    rows={3}
+                    disabled={busy || draft.videoLocked}
+                    className="w-full bg-bg-secondary border border-border rounded px-2 py-1.5 text-xs text-text-primary resize-none focus:outline-none focus:border-accent-blue transition-colors disabled:opacity-60"
+                  />
+                </label>
+              )) : (
+                <label className="block space-y-1">
+                  <span className="text-[10px] text-text-muted">Video prompt</span>
+                  <AutoResizeTextarea
+                    value={draft.videoPrompt}
+                    onChange={event => updateDraft(index, { videoPrompt: event.target.value })}
+                    rows={4}
+                    disabled={busy || draft.videoLocked}
+                    className="w-full bg-bg-secondary border border-border rounded px-2 py-1.5 text-xs text-text-primary resize-none focus:outline-none focus:border-accent-blue transition-colors disabled:opacity-60"
+                  />
+                </label>
+              )}
+              {draft.showNegative && (
+                <label className="block space-y-1">
+                  <span className="text-[10px] text-text-muted">Negative prompt</span>
+                  <AutoResizeTextarea
+                    value={draft.negativePrompt}
+                    onChange={event => updateDraft(index, { negativePrompt: event.target.value })}
+                    rows={2}
+                    disabled={busy || draft.videoLocked}
+                    className="w-full bg-bg-secondary border border-border rounded px-2 py-1.5 text-xs text-text-primary resize-none focus:outline-none focus:border-accent-blue transition-colors disabled:opacity-60"
+                  />
+                </label>
+              )}
+            </div>
+          )
+        })}
+      </div>
+      <div className="flex gap-2">
+        <button
+          type="button"
+          onClick={() => { void approve() }}
+          disabled={busy || !drafts?.length}
+          className="flex-1 py-2 rounded-lg bg-accent-blue text-white text-xs font-medium hover:bg-accent-blue-hover transition-colors disabled:opacity-50"
+        >
+          {busy ? 'Starting…' : 'Approve & render'}
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            if (live) void stopPipeline({ keepAttachment: true })
+            else onClose()
+          }}
+          disabled={busy}
+          className="px-3 py-2 rounded-lg border border-border text-xs text-text-secondary hover:text-text-primary disabled:opacity-50"
+        >
+          {live ? 'Cancel' : 'Close'}
+        </button>
+      </div>
     </div>
   )
 }

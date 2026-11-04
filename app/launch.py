@@ -10578,6 +10578,31 @@ async def director_pipeline_continue(pid: str, request: Request):
     return {"status": "resumed"}
 
 
+@api.post("/api/v1/director/pipeline/{pid}/shot-review/approve")
+def director_approve_shot_review(pid: str):
+    """Remember that shot-prompt review is finished so Resume can render.
+
+    Used when a run was cancelled or interrupted before rendering and the
+    user edits the saved prompts, then continues. A live pause uses
+    /continue instead.
+    """
+    _init_pipeline()
+    from services.director_pipeline import (
+        PipelineBusyError,
+        _lah_approve_saved_shot_review,
+    )
+    base = wgp.server_config.get("save_path", "outputs")
+    try:
+        ok = _lah_approve_saved_shot_review(base, pid)
+    except PipelineBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not ok:
+        raise HTTPException(status_code=404, detail="Pipeline not found")
+    return {"status": "approved"}
+
+
 @api.post("/api/v1/director/pipeline/{pid}/stop")
 def director_pipeline_stop(pid: str):
     """Cancel a running pipeline."""

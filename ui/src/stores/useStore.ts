@@ -86,6 +86,23 @@ let _directorGpuLimitsChanged = false
 let _enhancementDefaultChanged = false
 let _kreaIdentitySettingsChanged = false
 const STUDIO_VIDEO_CREATE_ROUTE_KEY = 'maestro_studio_video_create_route_v1'
+// _lah_: remembered Director choice. Default off, so a new browser still
+// renders as soon as planning finishes.
+const DIRECTOR_REVIEW_SHOT_PROMPTS_KEY = 'maestro_director_review_shot_prompts'
+
+function _loadDirectorReviewShotPrompts(): boolean {
+  try {
+    return localStorage.getItem(DIRECTOR_REVIEW_SHOT_PROMPTS_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function _saveDirectorReviewShotPrompts(enabled: boolean) {
+  try {
+    localStorage.setItem(DIRECTOR_REVIEW_SHOT_PROMPTS_KEY, enabled ? '1' : '0')
+  } catch { /* private window; the choice still lasts for this session */ }
+}
 
 type StudioVideoRoutePreferences = {
   route: StudioVideoCreateRoute
@@ -2313,6 +2330,8 @@ interface AppState {
   directorSpeakers: string[]
   directorSpeakerMappings: SpeakerMapping[]
   directorAutoMode: boolean
+  /** When on, Auto waits after planning so the shot prompts can be edited. */
+  directorReviewShotPrompts: boolean
   directorSeamless: boolean
   directorShotImageGuidance: DirectorShotImageGuidance
   /** Completed LLM stream outputs, kept so the thinking/output boxes stay
@@ -2343,6 +2362,7 @@ interface AppState {
   directorH3FirstBlockCacheMultiplierByModel: Record<string, number>
   directorH3FirstBlockCacheWarmupByModel: Record<string, number>
   setDirectorAutoMode: (v: boolean) => void
+  setDirectorReviewShotPrompts: (v: boolean) => void
   setDirectorSeamless: (v: boolean) => void
   setDirectorShotImageGuidance: (v: DirectorShotImageGuidance) => void
   setDirectorSkill: (skill: DirectorSkill) => void
@@ -2403,6 +2423,8 @@ interface AppState {
   directorApplyToClips: () => void
   directorGenerate: () => void
   directorReset: () => void
+  /** Back to the description, keeping the song, pictures, and settings. */
+  directorReviseBrief: () => void
   directorEditClipPlan: (index: number, field: 'video_prompt' | 'image_prompt', value: string) => void
   _uploadDirectorRefs: () => Promise<{ refImagePath: string | null; charPaths: string[]; locPaths: string[] }>
 
@@ -2433,8 +2455,8 @@ interface AppState {
   directorSourcePipelineId: string | null
   directorProjectId: string | null
   startDirectorPipeline: (mode?: 'now' | 'queue') => Promise<void>
-  continuePipeline: (updates?: { clip_plans?: Array<{ video_prompt: string; image_prompt: string }> }) => Promise<void>
-  stopPipeline: () => Promise<void>
+  continuePipeline: (updates?: { clip_plans?: Array<Record<string, unknown>> }) => Promise<void>
+  stopPipeline: (options?: { keepAttachment?: boolean }) => Promise<void>
   pollPipelineStatus: () => void
 }
 
@@ -2488,6 +2510,8 @@ async function _buildDirectorRestorePatch(
           ...(clip.window_count > 1 ? { window_count: clip.window_count } : {}),
           ...(Array.isArray(raw.visual_changes) ? { visual_changes: raw.visual_changes } : {}),
           ...(typeof raw.image_source === 'string' ? { image_source: raw.image_source } : {}),
+          ...(typeof raw.negative_prompt === 'string' && raw.negative_prompt
+            ? { negative_prompt: raw.negative_prompt } : {}),
         }
       }) as ClipPlan[]
     : (Array.isArray(ui.directorClipPlans) ? ui.directorClipPlans as ClipPlan[] : [])
@@ -2682,6 +2706,9 @@ async function _buildDirectorRestorePatch(
     : savedStep === 'plan' || savedStep === 'generate_images' || savedStep === 'plan_video'
       ? 'style'
       : savedStep
+  if (typeof ui.directorReviewShotPrompts === 'boolean') {
+    _saveDirectorReviewShotPrompts(ui.directorReviewShotPrompts)
+  }
 
   return {
     sidebarMode: 'director',
@@ -2726,6 +2753,9 @@ async function _buildDirectorRestorePatch(
     directorSpeakerMappings: Array.isArray(ui.directorSpeakerMappings)
       ? ui.directorSpeakerMappings as SpeakerMapping[] : [],
     directorAutoMode: ui.directorAutoMode == null ? pipeline.auto_mode : Boolean(ui.directorAutoMode),
+    ...(typeof ui.directorReviewShotPrompts === 'boolean' ? {
+      directorReviewShotPrompts: ui.directorReviewShotPrompts,
+    } : {}),
     directorSeamless: ui.directorSeamless == null ? pipeline.seamless : Boolean(ui.directorSeamless),
     directorShotImageGuidance: (ui.directorShotImageGuidance || pipeline.shot_image_guidance || 'auto') as DirectorShotImageGuidance,
     directorLlmLog: Array.isArray(ui.directorLlmLog)
@@ -2775,9 +2805,11 @@ function _directorStepForPipelineStatus(
   fallback: AppState['directorStep'],
 ): AppState['directorStep'] {
   if (status.status === 'paused') {
+    if (status.pause_reason === 'awaiting_review') return 'plan'
     if (status.pause_reason === 'review_prompts') return 'review'
     if (status.pause_reason === 'review_images') return 'review_video'
   }
+  if (status.phase === 'awaiting_review') return 'plan'
   if (status.status === 'completed') return 'review_video'
   if (status.phase === 'planning' || status.phase === 'resuming' || status.phase === 'polishing_prompts') {
     return 'plan'
@@ -10844,6 +10876,7 @@ export const useStore = create<AppState>((set, get) => ({
   // the common flow), Seamless OFF (separate per-clip generations are easier
   // to retake/review than one rolling-window render).
   directorAutoMode: true,
+  directorReviewShotPrompts: _loadDirectorReviewShotPrompts(),
   directorSeamless: false,
   directorShotImageGuidance: 'auto' as DirectorShotImageGuidance,
   directorLlmLog: [],
@@ -10913,6 +10946,10 @@ export const useStore = create<AppState>((set, get) => ({
   directorSourcePipelineId: null,
   directorProjectId: null,
   setDirectorAutoMode: (v) => set({ directorAutoMode: v }),
+  setDirectorReviewShotPrompts: (v) => {
+    _saveDirectorReviewShotPrompts(v)
+    set({ directorReviewShotPrompts: v })
+  },
   setDirectorSeamless: (v) => set({ directorSeamless: v }),
   setDirectorShotImageGuidance: (v) => set({
     directorShotImageGuidance: v,
@@ -12073,6 +12110,23 @@ export const useStore = create<AppState>((set, get) => ({
       directorSourcePipelineId: null,
       directorProjectId: null,
       directorQueueEditingEntryId: null,
+    })
+  },
+
+  directorReviseBrief: () => {
+    _directorPipelinePollToken += 1
+    set({
+      directorStep: 'style',
+      directorClipPlans: [],
+      directorClipImages: [],
+      directorImageGenProgress: null,
+      directorError: null,
+      directorLoading: false,
+      directorLoadingMessage: null,
+      directorLlmLog: [],
+      pipelineId: null,
+      pipelineStatus: null,
+      pipelinePolling: false,
     })
   },
 
@@ -14695,7 +14749,7 @@ export const useStore = create<AppState>((set, get) => ({
     }
     const { directorPlannedClips, directorSceneDescription,
             directorAudioPath, directorAnalysis, directorReferenceImagePath,
-            directorAutoMode, directorSeamless, directorShotImageGuidance,
+            directorAutoMode, directorReviewShotPrompts, directorSeamless, directorShotImageGuidance,
             directorResolution, directorAspectRatio,
             directorVideoMaxShotFramesByModel, directorH3TurboModeByModel,
             directorH3TurboPresetByModel, directorH3SolModeByModel, directorH3SlaModeByModel,
@@ -14985,6 +15039,9 @@ export const useStore = create<AppState>((set, get) => ({
       // Held work and reviewed revisions cannot pause for browser review.
       auto_mode: mode === 'queue' || state.directorClipPlans.length > 0
         ? true : directorAutoMode,
+      // _lah_: off unless the remembered checkbox is on. The queue still
+      // renders on its own; the pipeline ignores this flag for held work.
+      review_shot_prompts: directorReviewShotPrompts === true,
       workspace: get().activeWorkspace,
       _director_project_id: state.directorProjectId || undefined,
       _director_parent_pipeline_id: state.directorSourcePipelineId || undefined,
@@ -15119,6 +15176,7 @@ export const useStore = create<AppState>((set, get) => ({
         directorSpeakers: state.directorSpeakers,
         directorSpeakerMappings: state.directorSpeakerMappings,
         directorAutoMode: state.directorAutoMode,
+        directorReviewShotPrompts: state.directorReviewShotPrompts === true,
         directorSeamless: state.directorSeamless,
         directorShotImageGuidance: state.directorShotImageGuidance,
         directorLlmLog: state.directorLlmLog,
@@ -15201,18 +15259,36 @@ export const useStore = create<AppState>((set, get) => ({
     if (!pid) return
     try {
       await api.continuePipeline(pid, updates)
-      set({ directorLoading: true })
+      set({ directorLoading: true, directorError: null, directorLoadingMessage: 'Starting render...' })
     } catch (e) {
-      console.error('Failed to continue pipeline:', e)
+      const msg = e instanceof Error ? e.message : 'Could not start the render'
+      set({ directorError: msg, directorLoading: false })
+      throw e
     }
   },
 
-  stopPipeline: async () => {
+  stopPipeline: async (options) => {
     const pid = get().pipelineId
     if (!pid) return
     try {
       await api.stopPipeline(pid)
       _directorPipelinePollToken += 1
+      if (options?.keepAttachment) {
+        const previous = get().pipelineStatus
+        set({
+          pipelinePolling: false,
+          directorLoading: false,
+          directorError: 'Review cancelled. Your song, pictures, and settings are still here.',
+          pipelineStatus: previous ? {
+            ...previous,
+            status: 'cancelled',
+            phase: 'cancelled',
+            pause_reason: null,
+            error: null,
+          } : previous,
+        })
+        return
+      }
       set({ pipelineId: null, pipelineStatus: null, pipelinePolling: false, directorLoading: false })
     } catch (e) {
       console.error('Failed to stop pipeline:', e)
@@ -15260,7 +15336,11 @@ export const useStore = create<AppState>((set, get) => ({
         // draft for the *next* immutable revision. Polling the active revision
         // must not overwrite prompt or scene-image edits the user is making
         // while that render continues in the background.
+        const awaitingShotReview = status.status === 'paused' && status.pause_reason === 'awaiting_review'
+        // The review screen keeps its own draft. Keep filling an empty list
+        // so the first paused poll can show the prompts, then leave it alone.
         const preserveNextRevisionDraft = get().directorStep === 'review_video'
+          || (awaitingShotReview && get().directorClipPlans.length > 0)
         const currentPlans = get().directorClipPlans
         const currentTimeline = get().directorPlannedClips
         const plansChanged = Boolean(status.clip_plans?.length) && (
@@ -15282,7 +15362,8 @@ export const useStore = create<AppState>((set, get) => ({
           set({
             ...(plansChanged ? { directorClipPlans: status.clip_plans } : {}),
             ...(timelineChanged ? { directorPlannedClips: status.planned_clips! } : {}),
-            ...(!currentPlans.length && plansChanged ? { directorStep: 'review' as const } : {}),
+            ...(!currentPlans.length && plansChanged && !awaitingShotReview && !get().directorReviewShotPrompts
+              ? { directorStep: 'review' as const } : {}),
           })
         }
 
@@ -15349,7 +15430,9 @@ export const useStore = create<AppState>((set, get) => ({
         // Handle pause
         if (status.status === 'paused') {
           set({ directorLoading: false })
-          if (status.pause_reason === 'review_prompts') {
+          if (status.pause_reason === 'awaiting_review') {
+            set({ directorStep: 'plan', directorError: null })
+          } else if (status.pause_reason === 'review_prompts') {
             set({ directorStep: 'review' })
           } else if (status.pause_reason === 'review_images') {
             set({ directorStep: 'review_video' })
