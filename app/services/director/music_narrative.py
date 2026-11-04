@@ -1278,6 +1278,30 @@ _LAH_SCENERY_HEADS = frozenset({
     "snow", "stone", "storm", "swamp", "terrain", "tundra", "valley",
     "water", "wilderness", "wind", "woods", "woodland",
 })
+# Imperatives and camera words from prompt-enhancer headings. They are not people.
+_LAH_DIRECTIVE_VERBS = frozenset({
+    "begin", "begins", "cut", "cuts", "follow", "follows", "hold", "holds",
+    "include", "includes", "keep", "keeps", "let", "make", "makes", "show",
+    "shows", "start", "starts", "use", "uses",
+})
+_LAH_ABSTRACT_WORDS = frozenset({
+    "angle", "beat", "camera", "chorus", "energy", "fade", "fades", "frame",
+    "lens", "lighting", "lyric", "lyrics", "mood", "music", "pacing", "quiet",
+    "section", "sequence", "song", "spacious", "tempo", "verse", "volume",
+})
+_LAH_NON_ACTOR_HEADS = _LAH_DIRECTIVE_VERBS | _LAH_ABSTRACT_WORDS | _LAH_SCENERY_HEADS
+_LAH_DIRECTIVE_PREFIX_RE = re.compile(
+    r"\s*(?:please\s+)?(?:begin|keep|keeps|follow|follows|use|uses|show|shows|"
+    r"cut|cuts|include|includes|let|make|hold|holds|start|starts)\b",
+    re.I,
+)
+_LAH_CAMERA_SHOT_RE = re.compile(
+    r"\bshot\s+(?:sequence|list|size|order|breakdown|heading)\b|"
+    r"\b(?:wide|medium|close[- ]?up|establishing|tracking|pov|insert|hero|"
+    r"beauty|locked|static|fixed)\s+shot\b|"
+    r"^\s*(?:[#*\-]+\s*)?shot\b",
+    re.I,
+)
 
 
 def _lah_strict_narrative() -> bool:
@@ -1320,6 +1344,141 @@ def _lah_weak_milestone(event: dict[str, Any]) -> bool:
 def _lah_aliases_are_scenery(aliases: list[str]) -> bool:
     heads = [words[-1] for alias in aliases if (words := _normal_text(alias).split())]
     return bool(heads) and all(head in _LAH_SCENERY_HEADS for head in heads)
+
+
+def _lah_narrative_max_events() -> int:
+    """Cap on kept milestones. 0 or a negative value means no cap."""
+
+    raw = os.environ.get("MAESTRO_NARRATIVE_MAX_EVENTS", "10")
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        return 10
+
+
+def _lah_filter_actor_aliases(aliases: list[str]) -> list[str]:
+    """Drop scenery, camera words, and imperative verbs mistaken for people."""
+
+    kept: list[str] = []
+    for alias in aliases:
+        words = _normal_text(alias).split()
+        if not words:
+            continue
+        if words[0] in _LAH_NON_ACTOR_HEADS or words[-1] in _LAH_NON_ACTOR_HEADS:
+            continue
+        kept.append(alias)
+    return kept
+
+
+def _lah_sentence_is_heading(sentence: str) -> bool:
+    line = sentence.strip().strip("#*_ \t")
+    if not line:
+        return False
+    if line.endswith(":"):
+        return True
+    letters = [char for char in line if char.isalpha()]
+    return bool(letters) and len(letters) >= 4 and (
+        sum(char.isupper() for char in letters) / len(letters) >= 0.8
+    )
+
+
+def _lah_has_story_actor(text: str) -> bool:
+    for _start, _end, aliases in _entity_candidates(text):
+        if not aliases:
+            continue
+        head = _normal_text(aliases[0]).split()
+        if not head or head[-1] in _LAH_NON_ACTOR_HEADS or head[-1] in _GENERIC_ENTITY_HEADS:
+            continue
+        return True
+    return False
+
+
+def _lah_camera_shot_match(sentence: str, start: int, end: int, verb: str) -> bool:
+    """True when ``shot`` is a camera or section label, not an attack."""
+
+    if _normal_text(verb) != "shot":
+        return False
+    if _PHYSICAL_ATTACK_CUE_RE.search(_action_clause(sentence, start, end)):
+        return False
+    if _lah_sentence_is_heading(sentence):
+        return True
+    window = sentence[max(0, start - 48):min(len(sentence), end + 48)]
+    if _LAH_CAMERA_SHOT_RE.search(window):
+        return True
+    return bool(re.match(r"\s*(?:[#*\-]+\s*)?shot\b", sentence, re.I))
+
+
+def _lah_skip_extracted_match(
+    sentence: str,
+    action_start: int,
+    action_end: int,
+    verb: str,
+) -> bool:
+    """Skip camera headings and imperatives that have no story actor."""
+
+    if _lah_camera_shot_match(sentence, action_start, action_end, verb):
+        return True
+    if _lah_sentence_is_heading(sentence):
+        return True
+    directive = _LAH_DIRECTIVE_PREFIX_RE.match(sentence)
+    if directive and not _lah_has_story_actor(sentence[:action_start]):
+        return True
+    return False
+
+
+def _lah_actorless_junk(event: dict[str, Any]) -> bool:
+    """Actorless attacks, flights, and bare production notes are not milestones."""
+
+    if _aliases(event, "actor_aliases"):
+        return False
+    kind = str(event.get("kind") or "").casefold()
+    if kind in {"attack", "flight", "landing", "boarding"}:
+        return True
+    if kind != "action":
+        return False
+    content = [
+        word for word in _lah_meaningful_words(event.get("text"))
+        if word not in _LAH_ABSTRACT_WORDS and word not in _LAH_BARE_MOTION_WORDS
+    ]
+    return len(content) <= 1
+
+
+def _lah_event_concreteness(event: dict[str, Any]) -> int:
+    score = 0
+    if _aliases(event, "actor_aliases"):
+        score += 5
+    kind = str(event.get("kind") or "").casefold()
+    if score >= 5 and kind in {"boarding", "combat", "flight", "landing", "attack"}:
+        score += 3
+    if len(_lah_meaningful_words(event.get("text"))) >= 3:
+        score += 2
+    return score
+
+
+def _lah_cap_narrative_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep the most concrete milestones, without dropping a long list of real ones.
+
+    A milestone with a real actor scores as concrete. When more concrete
+    milestones exist than the cap, they are all kept in source order so a
+    genuine sequence is not silently shortened. Weaker extras are dropped
+    first until the list fits ``MAESTRO_NARRATIVE_MAX_EVENTS``.
+    """
+
+    limit = _lah_narrative_max_events()
+    if limit <= 0 or len(events) <= limit:
+        return events
+    scored = [
+        (_lah_event_concreteness(event), index, event)
+        for index, event in enumerate(events)
+    ]
+    concrete = [item for item in scored if item[0] >= 5]
+    if len(concrete) >= limit:
+        chosen = concrete
+    else:
+        ranked = sorted(scored, key=lambda item: (-item[0], item[1]))
+        chosen = ranked[:limit]
+    chosen.sort(key=lambda item: item[1])
+    return [event for _score, _index, event in chosen]
 
 
 def _lah_phrase_contained(later: Any, earlier: Any) -> bool:
@@ -1365,22 +1524,33 @@ def _lah_action_subsumed_by(later: dict[str, Any], earlier: dict[str, Any]) -> b
 
 
 def _lah_prune_subsumed_milestones(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Drop scenery-only actors, actorless scraps, and repeated locomotion."""
+    """Drop scenery actors, instruction scraps, and repeated locomotion."""
 
     kept: list[dict[str, Any]] = []
     for event in events:
-        if str(event.get("kind") or "").casefold() != "action":
+        kind = str(event.get("kind") or "").casefold()
+        if kind == "combat":
             kept.append(event)
             continue
         cleaned = dict(event)
         aliases = cleaned.get("actor_aliases")
-        if isinstance(aliases, list) and _lah_aliases_are_scenery([str(alias) for alias in aliases]):
-            cleaned.pop("actor_aliases", None)
-        if _lah_weak_milestone(cleaned):
+        if isinstance(aliases, list):
+            filtered = _lah_filter_actor_aliases([str(alias) for alias in aliases])
+            if filtered:
+                cleaned["actor_aliases"] = filtered
+            else:
+                cleaned.pop("actor_aliases", None)
+        if _lah_actorless_junk(cleaned) or (
+            kind == "action" and _lah_weak_milestone(cleaned)
+        ):
+            continue
+        if kind != "action":
+            kept.append(cleaned)
             continue
         if any(_lah_action_subsumed_by(cleaned, prior) for prior in kept):
             continue
         kept.append(cleaned)
+    kept = _lah_cap_narrative_events(kept)
     for index, event in enumerate(kept, start=1):
         event["event_id"] = f"M{index}"
     return kept
@@ -1442,6 +1612,12 @@ def build_music_narrative_contract(
                 continue
             if _is_negated_before(visible_sentence, action_start):
                 continue
+            # _lah_ local fix: camera headings and bare imperatives are not
+            # story milestones. MAESTRO_STRICT_NARRATIVE=1 keeps upstream.
+            if not _lah_strict_narrative() and _lah_skip_extracted_match(
+                visible_sentence, action_start, action_end, verb_text,
+            ):
+                continue
             participants: list[list[str]] = []
             participant_names: list[str] = []
             if kind == "combat":
@@ -1470,6 +1646,9 @@ def build_music_narrative_contract(
                 actor_aliases = _actor_aliases(
                     visible_sentence, action_start, prior_actor, action_number,
                 )
+            # _lah_ local fix: "begin" / "keep" / "use" are not actors.
+            if not _lah_strict_narrative():
+                actor_aliases = _lah_filter_actor_aliases(actor_aliases)
             prior_actor = actor_aliases or prior_actor
             tail = sentence[action_end:]
             following = [

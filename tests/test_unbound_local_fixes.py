@@ -25,6 +25,7 @@ from services.director.planners.music_video import (
     MusicVideoPlanner,
     _lah_align_typed_lyrics,
     _lah_extract_typed_lyrics,
+    _lah_repair_music_arc_assignments,
 )
 from services import llm_service
 
@@ -411,6 +412,184 @@ class NarrativeWalkOrderTests(unittest.TestCase):
                 mounted, contract=contract, allocation=allocation, index=0,
             )
         self.assertIn("pending boarding", boarding or "")
+
+
+_ENHANCER_BRIEF = """
+SHOT SEQUENCE — follow the song's temporal order.
+
+The woman walks barefoot through the snow toward the dark pines.
+
+Begin walking into the mist.
+
+Keep opening quiet and spacious.
+
+Energy drops as the chorus fades.
+
+Descending into the moonlit pool.
+
+An apparition walks across the water.
+
+Wide shot of the barren shore.
+
+SHOT LIST:
+Close-up shot of her face.
+
+Follow the singer with a slow tracking shot.
+
+Use a low angle as she walks.
+
+The warrior draws a sword and attacks the shadow.
+
+The sailor climbs onto the boat, then the dragon flies over the ridge.
+"""
+
+
+def _outline_beats(count):
+    rows = []
+    for index in range(count):
+        rows.append({
+            "clip_index": index,
+            "visual_beat": f"The cast continues a distinct visible action in chapter {index + 1}.",
+            "purpose": "Advance this chapter of the song",
+            "environment": f"a different stretch of shore {index + 1}",
+            "camera": "slow lateral track",
+            "intentional_reprise": False,
+            "reprise_reason": "",
+        })
+    return rows
+
+
+class EnhancerBriefTests(unittest.TestCase):
+    def test_instruction_headings_do_not_become_milestones(self):
+        with _Env(MAESTRO_STRICT_NARRATIVE=None, MAESTRO_NARRATIVE_MAX_EVENTS=None):
+            events = build_music_narrative_contract(_ENHANCER_BRIEF)["events"]
+        texts = [event["text"] for event in events]
+        self.assertIn("walks barefoot through the snow toward the dark pines", texts)
+        self.assertIn("walks across the water", texts)
+        self.assertIn("draws a sword", texts)
+        self.assertIn("attacks the shadow", texts)
+        self.assertIn("climbs onto the boat", texts)
+        self.assertIn("flies over the ridge", texts)
+        self.assertEqual(events[texts.index("attacks the shadow")]["kind"], "attack")
+        self.assertIn("warrior", events[texts.index("attacks the shadow")]["actor_aliases"])
+        self.assertEqual(events[texts.index("climbs onto the boat")]["kind"], "boarding")
+        self.assertIn("sailor", events[texts.index("climbs onto the boat")]["actor_aliases"])
+        self.assertEqual(events[texts.index("flies over the ridge")]["kind"], "flight")
+        self.assertIn("dragon", events[texts.index("flies over the ridge")]["actor_aliases"])
+        blob = " ".join(texts).casefold()
+        self.assertNotIn("shot sequence", blob)
+        self.assertNotIn("walking into the mist", blob)
+        self.assertNotIn("opening quiet", blob)
+        self.assertNotIn("drops", blob)
+        self.assertNotIn("descending", blob)
+        self.assertNotIn("close-up", blob)
+        for event in events:
+            aliases = " ".join(event.get("actor_aliases") or [])
+            self.assertNotIn("begin", aliases)
+            self.assertNotIn("keep", aliases)
+            self.assertNotIn("use", aliases)
+            self.assertNotIn("tundra", aliases)
+
+        with _Env(MAESTRO_STRICT_NARRATIVE="1"):
+            strict = build_music_narrative_contract(_ENHANCER_BRIEF)["events"]
+        strict_texts = [event["text"] for event in strict]
+        self.assertTrue(any(event["kind"] == "attack" and "SHOT SEQUENCE" in event["text"] for event in strict))
+        self.assertIn("walking into the mist", strict_texts)
+        self.assertEqual(strict[strict_texts.index("walking into the mist")]["actor_aliases"], ["begin"])
+        self.assertIn("opening quiet and spacious", strict_texts)
+        self.assertEqual(strict[strict_texts.index("opening quiet and spacious")]["actor_aliases"], ["keep"])
+
+    def test_event_cap_drops_weaker_extras_but_not_real_acted_milestones(self):
+        walks = " ".join(
+            f"Walking through the ancient stone circle number {index} at dawn."
+            for index in range(12)
+        )
+        source = walks + " The sailor climbs onto the boat."
+        with _Env(MAESTRO_STRICT_NARRATIVE=None, MAESTRO_NARRATIVE_MAX_EVENTS=None):
+            capped = build_music_narrative_contract(source)["events"]
+        self.assertEqual(len(capped), 10)
+        self.assertEqual(capped[-1]["text"], "climbs onto the boat")
+        self.assertIn("sailor", capped[-1]["actor_aliases"])
+        self.assertNotIn("number 11", " ".join(event["text"] for event in capped))
+
+        parcels = " ".join(
+            f"The courier opens numbered parcel {index}." for index in range(17)
+        )
+        with _Env(MAESTRO_STRICT_NARRATIVE=None, MAESTRO_NARRATIVE_MAX_EVENTS="10"):
+            concrete = build_music_narrative_contract(parcels)["events"]
+        self.assertEqual(len(concrete), 17)
+
+        with _Env(MAESTRO_NARRATIVE_MAX_EVENTS="0", MAESTRO_STRICT_NARRATIVE=None):
+            uncapped = build_music_narrative_contract(source)["events"]
+        self.assertEqual(len(uncapped), 13)
+
+    def test_arc_autorepair_makes_a_backwards_assignment_usable(self):
+        repaired = _lah_repair_music_arc_assignments(
+            [("M2", 0), ("M2", 3), ("M9", 1), ("M1", 0), ("M3", 1), ("M4", 0)],
+            ["M1", "M2", "M3", "M4"],
+            4,
+        )
+        self.assertEqual(repaired, {"M1": 0, "M2": 0, "M3": 1, "M4": 1})
+        missing = _lah_repair_music_arc_assignments(
+            {"M1": 0, "M3": 3, "M9": 2},
+            ["M1", "M2", "M3", "M4"],
+            4,
+        )
+        self.assertEqual(missing, {"M1": 0, "M2": 0, "M3": 3, "M4": 3})
+        self.assertEqual(
+            _lah_repair_music_arc_assignments({"M1": 99, "M2": -4}, ["M1", "M2"], 4),
+            {"M1": 3, "M2": 3},
+        )
+
+        contract = {
+            "source": "A woman, a warrior, and a sailor.",
+            "events": [
+                {"event_id": "M1", "text": "walks through the snow", "kind": "action", "actor_aliases": ["woman"]},
+                {"event_id": "M2", "text": "draws a sword", "kind": "action", "actor_aliases": ["warrior"]},
+                {"event_id": "M3", "text": "attacks the shadow", "kind": "attack", "actor_aliases": ["warrior"]},
+                {"event_id": "M4", "text": "climbs onto the boat", "kind": "boarding", "actor_aliases": ["sailor"]},
+            ],
+        }
+        clips = [{"start": index * 8, "end": (index + 1) * 8, "label": "verse"} for index in range(4)]
+        beats = _outline_beats(4)
+        backwards = {
+            "beats": beats,
+            "source_event_clips": {"M1": 0, "M2": 0, "M3": 1, "M4": 0, "M9": 3},
+        }
+        ordered_keys = {
+            "beats": beats,
+            "source_event_clips": {"M1": 0, "M2": 0, "M3": 1, "M4": 0},
+        }
+
+        def planner_for(tag):
+            planner = MusicVideoPlanner(llm_generate=lambda **_kw: "[]")
+            planner._configure_planning_runtime(
+                {}, kind="music_video", fingerprint_payload={"arc": tag},
+            )
+            planner._music_narrative_contract = contract
+            planner._use_lyrics_context = False
+            return planner
+
+        planner = planner_for("repair")
+        with _Env(MAESTRO_MUSIC_ARC_AUTOREPAIR=None, MAESTRO_STRICT_NARRATIVE=None), \
+                patch.object(planner, "_call_llm_json", return_value=backwards):
+            result = planner._plan_music_arc(clips, contract["source"])
+        self.assertEqual(
+            [row["source_event_ids"] for row in result],
+            [["M1", "M2"], ["M3", "M4"], [], []],
+        )
+
+        planner = planner_for("strict-off")
+        with _Env(MAESTRO_MUSIC_ARC_AUTOREPAIR="0"), \
+                patch.object(planner, "_call_llm_json", return_value=ordered_keys):
+            with self.assertRaisesRegex(RuntimeError, "exactly once and in source order"):
+                planner._plan_music_arc(clips, contract["source"])
+
+        planner = planner_for("strict")
+        with _Env(MAESTRO_STRICT_NARRATIVE="1", MAESTRO_MUSIC_ARC_AUTOREPAIR=None), \
+                patch.object(planner, "_call_llm_json", return_value=ordered_keys):
+            with self.assertRaisesRegex(RuntimeError, "exactly once and in source order"):
+                planner._plan_music_arc(clips, contract["source"])
 
 
 class LyricSyncTests(unittest.TestCase):

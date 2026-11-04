@@ -2315,6 +2315,83 @@ def _lah_align_typed_lyrics(scene_description: str, lyrics):
     print(f"[LyricsAlign] aligned {len(out)} typed lyric lines to Whisper timing ({len(spans)} matched directly)")
     return out
 
+
+def _lah_music_arc_autorepair() -> bool:
+    """Repair a bad arc assignment instead of aborting the outline.
+
+    MAESTRO_MUSIC_ARC_AUTOREPAIR=0 keeps the hard failure.
+    MAESTRO_STRICT_NARRATIVE=1 keeps it too, so strict mode is upstream.
+    """
+
+    if os.environ.get("MAESTRO_STRICT_NARRATIVE", "0") == "1":
+        return False
+    return os.environ.get("MAESTRO_MUSIC_ARC_AUTOREPAIR", "1") != "0"
+
+
+def _lah_repair_music_arc_assignments(raw, event_ids, clip_count) -> dict:
+    """Drop unknown ids, keep the first copy, fill gaps, and force source order.
+
+    Clip indices are clamped into the timeline and then made nondecreasing.
+    A missing id is placed on the earliest clip that still sits between its
+    neighbors. ``raw`` may be a dict or an ordered list of pairs; the first
+    usable copy of an id wins.
+    """
+
+    expected = [
+        event_id for event_id in event_ids
+        if isinstance(event_id, str) and event_id.strip()
+    ]
+    known = set(expected)
+    pairs = []
+    if isinstance(raw, dict):
+        pairs = list(raw.items())
+    elif isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                pairs.append((item[0], item[1]))
+            elif isinstance(item, dict):
+                pairs.append((item.get("event_id"), item.get("clip_index")))
+    chosen: dict = {}
+    for event_id, index in pairs:
+        if not isinstance(event_id, str) or event_id not in known or event_id in chosen:
+            continue
+        if isinstance(index, bool) or not isinstance(index, int):
+            continue
+        chosen[event_id] = index
+
+    last = max(0, int(clip_count) - 1) if isinstance(clip_count, int) and clip_count > 0 else 0
+    slots: list = []
+    for event_id in expected:
+        value = chosen.get(event_id)
+        if value is None:
+            slots.append(None)
+        else:
+            slots.append(min(max(0, value), last))
+    for index, value in enumerate(slots):
+        if value is not None:
+            continue
+        previous = next(
+            (slots[cursor] for cursor in range(index - 1, -1, -1) if slots[cursor] is not None),
+            None,
+        )
+        following = next(
+            (slots[cursor] for cursor in range(index + 1, len(slots)) if slots[cursor] is not None),
+            None,
+        )
+        low = 0 if previous is None else previous
+        high = last if following is None else following
+        if low > high:
+            low, high = high, low
+        slots[index] = low
+    running = 0
+    for index, value in enumerate(slots):
+        value = running if value is None else value
+        value = min(max(value, running), last)
+        slots[index] = value
+        running = value
+    return {event_id: slots[index] for index, event_id in enumerate(expected)}
+
+
 def _lah_fill_missing_clip_structure(row: dict, previous_rows: list, include_image_fields: bool) -> list:
     """Local AI Helper patch: defaults for missing list/dict clip fields."""
     import re as _re
@@ -3047,15 +3124,37 @@ class MusicVideoPlanner(BasePlanner):
                     raise ValueError("outline response must contain beats and source_event_clips")
                 assignments = envelope.get("source_event_clips")
                 rows = envelope.get("beats")
-                if not isinstance(assignments, dict) or set(assignments) != set(event_ids):
+                if not isinstance(assignments, dict):
                     raise ValueError("source_event_clips must contain exactly the required source-event keys")
-                for event_id in event_ids:
-                    index = assignments[event_id]
-                    if (
-                        not isinstance(index, int) or isinstance(index, bool)
-                        or index < 0 or index >= len(groups)
-                    ):
-                        raise ValueError(f"source event {event_id} needs a valid zero-based timeline index")
+                # _lah_ local fix: a long brief makes the model assign later
+                # events to earlier clips. Repair that before normalize.
+                # MAESTRO_MUSIC_ARC_AUTOREPAIR=0 and MAESTRO_STRICT_NARRATIVE=1
+                # keep the original hard failure.
+                if _lah_music_arc_autorepair():
+                    for event_id, index in assignments.items():
+                        if not isinstance(event_id, str) or event_id not in event_ids:
+                            continue
+                        if isinstance(index, bool) or not isinstance(index, int):
+                            raise ValueError(
+                                f"source event {event_id} needs a valid zero-based timeline index"
+                            )
+                    assignments = _lah_repair_music_arc_assignments(
+                        assignments, event_ids, len(groups),
+                    )
+                else:
+                    if set(assignments) != set(event_ids):
+                        raise ValueError(
+                            "source_event_clips must contain exactly the required source-event keys"
+                        )
+                    for event_id in event_ids:
+                        index = assignments[event_id]
+                        if (
+                            not isinstance(index, int) or isinstance(index, bool)
+                            or index < 0 or index >= len(groups)
+                        ):
+                            raise ValueError(
+                                f"source event {event_id} needs a valid zero-based timeline index"
+                            )
                 rows = coerce_music_arc_rows(rows, len(groups))
                 if any("source_event_ids" in row for row in rows):
                     raise ValueError("outline beats must omit source_event_ids; use source_event_clips")
