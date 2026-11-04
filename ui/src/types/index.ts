@@ -1802,6 +1802,8 @@ export interface ClipPlan {
   window_prompts?: string[]
   keyframe_prompts?: string[]
   negative_prompt?: string
+  /** Corrected line sung during this shot. Whisper text is not shown here. */
+  _lah_sung_lyrics?: string
   window_count?: number
   visual_changes?: unknown[]
   image_source?: string

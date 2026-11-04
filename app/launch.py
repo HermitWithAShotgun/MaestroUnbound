@@ -10907,7 +10907,7 @@ async def director_v2_plan(request: Request):
 
         # Build planner kwargs from request body
         planner_kwargs = {}
-        for key in ["clips", "scene_description", "story_description", "lyrics", "bpm", "use_lyrics_context",
+        for key in ["clips", "scene_description", "story_description", "lyrics", "typed_lyrics", "bpm", "use_lyrics_context",
                      "reference_image_path", "speaker_mappings", "characters",
                      "audio_path", "target_duration", "target_scenes", "narrative_mode",
                      "fps", "frames_steps", "frames_minimum",

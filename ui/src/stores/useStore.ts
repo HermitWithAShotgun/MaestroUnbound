@@ -2286,6 +2286,9 @@ interface AppState {
   directorEnergyBias: number | null
   directorClipPlans: ClipPlan[]
   directorSceneDescription: string
+  /** Optional lyric sheet. When filled, it replaces Whisper and brief detection. */
+  directorTypedLyrics: string
+  directorSetTypedLyrics: (lyrics: string) => void
   directorLoading: boolean
   /** Sub-status for the current loading phase (e.g. "Loading
    *  transcription model (first use downloads ~300MB)..."). Set by
@@ -2726,6 +2729,7 @@ async function _buildDirectorRestorePatch(
         : pipeline.use_lyrics_context === true,
     shortFilmPath,
     directorSceneDescription: String(ui.directorSceneDescription || pipeline.scene_description || ''),
+    directorTypedLyrics: typeof ui.directorTypedLyrics === 'string' ? ui.directorTypedLyrics : '',
     directorAudioPath: audioPath,
     directorAudioFile: audioPath ? new File([], audioName, { type: 'audio/wav' }) : null,
     directorAnalysis: analysis,
@@ -10825,6 +10829,8 @@ export const useStore = create<AppState>((set, get) => ({
   directorEnergyBias: null,
   directorClipPlans: [],
   directorSceneDescription: '',
+  directorTypedLyrics: '',
+  directorSetTypedLyrics: (lyrics) => set({ directorTypedLyrics: lyrics }),
   directorLoading: false,
   directorLoadingMessage: null,
   directorError: null,
@@ -11681,6 +11687,7 @@ export const useStore = create<AppState>((set, get) => ({
           clips: directorPlannedClips,
           scene_description: directorSceneDescription,
           lyrics: directorAnalysis?.lyrics ?? undefined,
+          typed_lyrics: get().directorTypedLyrics.trim() || undefined,
           use_lyrics_context: get().directorUseLyricsContext,
           bpm: directorAnalysis?.bpm ?? 120,
           reference_image_path: refImagePath ?? undefined,
@@ -11697,6 +11704,7 @@ export const useStore = create<AppState>((set, get) => ({
           ...timelineOptions,
           scene_description: directorSceneDescription,
           lyrics: directorAnalysis?.lyrics ?? undefined,
+          typed_lyrics: get().directorTypedLyrics.trim() || undefined,
           use_lyrics_context: get().directorUseLyricsContext,
           bpm: directorAnalysis?.bpm ?? 120,
           reference_image_path: refImagePath,
@@ -11752,6 +11760,7 @@ export const useStore = create<AppState>((set, get) => ({
         clips: directorPlannedClips,
         scene_description: directorSceneDescription,
         lyrics: directorAnalysis?.lyrics ?? undefined,
+        typed_lyrics: get().directorTypedLyrics.trim() || undefined,
         use_lyrics_context: get().directorUseLyricsContext,
         bpm: directorAnalysis?.bpm ?? 120,
         reference_image_path: directorReferenceImagePath,
@@ -12073,6 +12082,7 @@ export const useStore = create<AppState>((set, get) => ({
       directorEnergyBias: null,
       directorClipPlans: [],
       directorSceneDescription: '',
+      directorTypedLyrics: '',
       directorLoading: false,
       directorError: null,
       directorReferenceImage: null,
@@ -15090,6 +15100,7 @@ export const useStore = create<AppState>((set, get) => ({
       llm_device: state.servicesConfig?.llm_device || state.llmStatus?.device,
       llm_provider: state.servicesConfig?.llm_provider || 'local',
       lyrics: directorAnalysis?.lyrics || '',
+      typed_lyrics: state.directorTypedLyrics.trim() || undefined,
       bpm: directorAnalysis?.bpm,
       speaker_mappings: directorSpeakerMappings,
       characters: shortFilmCharacters,
@@ -15170,6 +15181,7 @@ export const useStore = create<AppState>((set, get) => ({
           && state.directorUseLyricsContext,
         directorStep: state.directorStep,
         directorSceneDescription: state.directorSceneDescription,
+        directorTypedLyrics: state.directorTypedLyrics,
         directorAudioName: exactDriveReference?.filename
           || state.directorAudioFile?.name || null,
         directorAnalysis: state.directorAnalysis,
@@ -15359,6 +15371,7 @@ export const useStore = create<AppState>((set, get) => ({
             clip.start !== currentTimeline[index]?.start
             || clip.end !== currentTimeline[index]?.end
             || clip.duration_frames !== currentTimeline[index]?.duration_frames
+            || (clip.sung_lyrics || '') !== (currentTimeline[index]?.sung_lyrics || '')
           ))
         )
         if (!preserveNextRevisionDraft && (plansChanged || timelineChanged)) {

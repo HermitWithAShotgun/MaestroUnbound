@@ -1443,6 +1443,7 @@ def _save_pipeline_state_locked(pid: str) -> bool:
                 plan.get("_director_prompt_user_edited")
             ),
             "negative_prompt": plan.get("negative_prompt", "") or "",
+            "_lah_sung_lyrics": plan.get("_lah_sung_lyrics", "") or "",
             "_director_vocal_contract": plan.get("_director_vocal_contract"),
             "_director_h3_source_prompt": plan.get("_director_h3_source_prompt"),
             "_director_h3_compiled_prompt": plan.get("_director_h3_compiled_prompt"),
@@ -2033,11 +2034,11 @@ def update_clip_prompt(out_dir: str, pid: str, clip_index: int, update: dict) ->
             raise ValueError("Prompt update must be a JSON object")
         supplied = {key: update[key] for key in (
             "image_prompt", "video_prompt", "window_prompts",
-            "keyframe_prompts", "negative_prompt",
+            "keyframe_prompts", "negative_prompt", "sung_lyrics",
         ) if key in update}
         if not supplied:
             raise ValueError("No prompt field was supplied")
-        for key in ("image_prompt", "video_prompt", "negative_prompt"):
+        for key in ("image_prompt", "video_prompt", "negative_prompt", "sung_lyrics"):
             if key in supplied and not isinstance(supplied[key], str):
                 raise ValueError(f"{key} must be text")
         if "window_prompts" in supplied and (
@@ -2063,6 +2064,7 @@ def update_clip_prompt(out_dir: str, pid: str, clip_index: int, update: dict) ->
                     "This clip has multiple window prompts; save window_prompts instead"
                 )
             previous_prompt = clip.get("video_prompt", "")
+            sung_line = supplied.pop("sung_lyrics", None)
             clip.update(supplied)
             if "window_prompts" in supplied:
                 clip["video_prompt"] = "\n".join(supplied["window_prompts"])
@@ -2079,6 +2081,33 @@ def update_clip_prompt(out_dir: str, pid: str, clip_index: int, update: dict) ->
                 if clip.get("video_filename") and clip["video_prompt"] != previous_prompt:
                     clip.setdefault("_director_rendered_prompt", previous_prompt)
                     clip["video_stale"] = True
+            if isinstance(sung_line, str):
+                planned = clip.get("planned_clip")
+                if _lah_store_sung_lyrics(
+                    clip, planned if isinstance(planned, dict) else None, sung_line,
+                ):
+                    clip["_director_h3_source_prompt"] = clip.get("video_prompt") or ""
+                    clip["_director_prompt_user_edited"] = True
+                    clip["_director_h3_compiled_prompt"] = ""
+                    clip["_director_dialogue_beats"] = []
+                    if clip.get("video_filename") and clip["video_prompt"] != previous_prompt:
+                        clip.setdefault("_director_rendered_prompt", previous_prompt)
+                        clip["video_stale"] = True
+                if isinstance(planned, dict):
+                    try:
+                        shot_start = float(planned.get("start") or 0)
+                        shot_end = float(planned.get("end") or 0)
+                    except (TypeError, ValueError):
+                        shot_start, shot_end = 0.0, 0.0
+                    if shot_end > shot_start:
+                        snapshot = state.get("_params_snapshot")
+                        if isinstance(snapshot, dict):
+                            _lah_rewrite_lyric_segments(
+                                snapshot.get("lyrics"),
+                                shot_start,
+                                shot_end,
+                                sung_line,
+                            )
 
         with _pipeline_file_lock:
             return _update_saved_pipeline_locked(out_dir, pid, apply_update) is not None
@@ -5411,6 +5440,98 @@ def _lah_attach_sung_lyrics(planned_clips, lyrics) -> None:
             clip["sung_lyrics"] = " ".join(parts)
 
 
+def _lah_copy_sung_lyrics_onto_plans(clip_plans, planned_clips) -> None:
+    """Keep the shot plan and the timeline on the same sung line."""
+    if not isinstance(clip_plans, list) or not isinstance(planned_clips, list):
+        return
+    for index, plan in enumerate(clip_plans):
+        if not isinstance(plan, dict) or index >= len(planned_clips):
+            continue
+        clip = planned_clips[index]
+        if isinstance(clip, dict) and isinstance(clip.get("sung_lyrics"), str):
+            plan["_lah_sung_lyrics"] = clip["sung_lyrics"]
+
+
+def _lah_replace_embedded_lyric(text: str, old: str, new: str) -> str:
+    if not old or old == new or old not in text:
+        return text
+    return text.replace(old, new)
+
+
+def _lah_store_sung_lyrics(plan: dict, planned_clip, new_text: str) -> bool:
+    """Save one shot's sung line. Returns True when a prompt quote changed.
+
+    The line is replaced inside video_prompt and window prompts only when
+    those already contain the previous line. A lyric is not inserted into a
+    prompt that did not quote it.
+    """
+    if not isinstance(plan, dict) or not isinstance(new_text, str):
+        return False
+    old = ""
+    if isinstance(planned_clip, dict) and isinstance(planned_clip.get("sung_lyrics"), str):
+        old = planned_clip["sung_lyrics"]
+    elif isinstance(plan.get("_lah_sung_lyrics"), str):
+        old = plan["_lah_sung_lyrics"]
+    if new_text == old:
+        return False
+    if isinstance(planned_clip, dict):
+        planned_clip["sung_lyrics"] = new_text
+    plan["_lah_sung_lyrics"] = new_text
+    changed = False
+    video = str(plan.get("video_prompt") or "")
+    replaced = _lah_replace_embedded_lyric(video, old, new_text)
+    if replaced != video:
+        plan["video_prompt"] = replaced
+        changed = True
+    windows = plan.get("window_prompts")
+    if isinstance(windows, list) and old:
+        updated_windows = []
+        windows_changed = False
+        for item in windows:
+            text = _lah_prompt_text(item)
+            updated = _lah_replace_embedded_lyric(text, old, new_text)
+            if updated != text:
+                windows_changed = True
+            updated_windows.append(updated)
+        if windows_changed:
+            plan["window_prompts"] = updated_windows
+            if len(updated_windows) > 1:
+                plan["video_prompt"] = "\n".join(updated_windows)
+            elif not changed:
+                plan["video_prompt"] = updated_windows[0]
+            changed = True
+    return changed
+
+
+def _lah_rewrite_lyric_segments(lyrics, start, end, new_text: str) -> None:
+    """Point the saved transcript for this shot at the reviewed line."""
+    if not isinstance(lyrics, list):
+        return
+    overlapping = []
+    for index, line in enumerate(lyrics):
+        if not isinstance(line, dict):
+            continue
+        try:
+            line_start = float(line.get("start") or 0)
+            line_end = float(line.get("end") or 0)
+        except (TypeError, ValueError):
+            continue
+        if line_start < end and line_end > start:
+            overlapping.append(index)
+    if not overlapping:
+        if str(new_text or "").strip():
+            lyrics.append({
+                "start": start,
+                "end": end,
+                "text": new_text,
+                "speaker": None,
+            })
+        return
+    lyrics[overlapping[0]]["text"] = new_text
+    for index in overlapping[1:]:
+        lyrics[index]["text"] = ""
+
+
 def _lah_prompt_text(item) -> str:
     if isinstance(item, str):
         return item
@@ -5431,12 +5552,17 @@ def _lah_string_list(value):
     return cleaned
 
 
-def _lah_apply_reviewed_shot_prompts(clip_plans, updates) -> int:
+def _lah_apply_reviewed_shot_prompts(
+    clip_plans,
+    updates,
+    planned_clips=None,
+    lyrics=None,
+) -> int:
     """Merge reviewed text onto saved plans. Returns how many shots changed.
 
     Untouched contract fields stay in place. Only a shot whose image, video,
-    window, keyframe, or negative text actually changed is marked user-edited,
-    so a later H3 compile will not put the old wording back.
+    window, keyframe, negative, or embedded lyric text actually changed is
+    marked user-edited, so a later H3 compile will not put the old wording back.
     """
     if not isinstance(clip_plans, list) or not isinstance(updates, list):
         return 0
@@ -5484,6 +5610,36 @@ def _lah_apply_reviewed_shot_prompts(clip_plans, updates) -> int:
             and "window_prompts" not in incoming
         ):
             plan["window_prompts"] = [str(plan.get("video_prompt") or "")]
+        planned_clip = None
+        if isinstance(planned_clips, list) and index < len(planned_clips):
+            planned_clip = planned_clips[index]
+        if "sung_lyrics" in incoming and isinstance(incoming["sung_lyrics"], str):
+            previous_line = ""
+            if isinstance(planned_clip, dict) and isinstance(planned_clip.get("sung_lyrics"), str):
+                previous_line = planned_clip["sung_lyrics"]
+            elif isinstance(plan.get("_lah_sung_lyrics"), str):
+                previous_line = plan["_lah_sung_lyrics"]
+            if incoming["sung_lyrics"] != previous_line:
+                if _lah_store_sung_lyrics(plan, planned_clip, incoming["sung_lyrics"]):
+                    video_changed = True
+                    windows = plan.get("window_prompts") or []
+                    if (
+                        isinstance(windows, list)
+                        and len(windows) == 1
+                        and "window_prompts" not in incoming
+                    ):
+                        plan["window_prompts"] = [str(plan.get("video_prompt") or "")]
+                text_changed = True
+                if isinstance(planned_clip, dict):
+                    try:
+                        shot_start = float(planned_clip.get("start") or 0)
+                        shot_end = float(planned_clip.get("end") or 0)
+                    except (TypeError, ValueError):
+                        shot_start, shot_end = 0.0, 0.0
+                    if shot_end > shot_start:
+                        _lah_rewrite_lyric_segments(
+                            lyrics, shot_start, shot_end, incoming["sung_lyrics"],
+                        )
         if not text_changed:
             continue
         changed_count += 1
@@ -5585,9 +5741,12 @@ def continue_pipeline(pid: str, updates: Optional[dict] = None):
             return False
         if updates and "clip_plans" in updates:
             if p.get("pause_reason") == _LAH_AWAITING_REVIEW:
+                saved_params = p.get("params") if isinstance(p.get("params"), dict) else {}
                 _lah_apply_reviewed_shot_prompts(
                     p.get("clip_plans") or [],
                     updates.get("clip_plans"),
+                    planned_clips=p.get("_planned_clips"),
+                    lyrics=saved_params.get("lyrics"),
                 )
             else:
                 p["clip_plans"] = updates["clip_plans"]
@@ -5757,6 +5916,7 @@ def _resume_pipeline_reserved(pid: str, out_dir: str) -> tuple[bool, str]:
             c.get("_director_prompt_user_edited")
         ),
         "negative_prompt": c.get("negative_prompt", "") or "",
+        "_lah_sung_lyrics": c.get("_lah_sung_lyrics", "") or "",
         "_director_vocal_contract": c.get("_director_vocal_contract"),
         "_director_h3_source_prompt": c.get("_director_h3_source_prompt"),
         "_director_h3_compiled_prompt": c.get("_director_h3_compiled_prompt"),
@@ -6198,7 +6358,17 @@ def _run_pipeline(pid: str, resume: bool = False):
             pid=pid,
         )
 
-        _update_pipeline(pid, clip_plans=clip_plans, llm_streaming=False)
+        # _lah_: the review list reads sung_lyrics off each shot. Attach the
+        # corrected transcript before the plan is published, so the first
+        # status poll is not still showing Whisper.
+        _lah_attach_sung_lyrics(planned_clips, params.get("lyrics"))
+        _lah_copy_sung_lyrics_onto_plans(clip_plans, planned_clips)
+        _update_pipeline(
+            pid,
+            clip_plans=clip_plans,
+            _planned_clips=planned_clips,
+            llm_streaming=False,
+        )
         _save_pipeline_state(pid)  # Save after planning
 
         # Check cancellation
@@ -6792,6 +6962,21 @@ def _run_planning_v2(pid: str, params: dict, pipeline_type: str):
 
     # Build planner kwargs
     scene_description = params.get("scene_description", "")
+    # _lah_: the review screen and every later lyric read use the same words
+    # the planner uses. Typed lyrics replace Whisper's wording here, before
+    # the plan is built, instead of only inside the planner.
+    if pipeline_type == "music_video":
+        try:
+            from services.director.planners.music_video import _lah_align_typed_lyrics
+            corrected_lyrics = _lah_align_typed_lyrics(
+                scene_description,
+                params.get("lyrics"),
+                params.get("typed_lyrics"),
+            )
+            if isinstance(corrected_lyrics, list):
+                params["lyrics"] = corrected_lyrics
+        except Exception as _lah_exc:
+            print(f"[LyricsAlign] pipeline skipped: {_lah_exc}")
     from services.director.reference_inputs import planning_reference_inputs, VISUAL_IDENTITY_GUIDANCE
     visual_inputs = planning_reference_inputs(params)
     reference_image_path = visual_inputs["reference_image_path"]
@@ -6946,6 +7131,7 @@ def _run_planning_v2(pid: str, params: dict, pipeline_type: str):
             "clips": planned_clips,
             "scene_description": scene_description,
             "lyrics": params.get("lyrics"),
+            "typed_lyrics": params.get("typed_lyrics"),
             "bpm": params.get("bpm", 120),
             "audio_vocals_path": params.get("audio_vocals_path"),
             "use_lyrics_context": params.get("use_lyrics_context") is True,

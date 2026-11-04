@@ -1586,6 +1586,31 @@ function DirectorResolutionSelector({ disabled = false }: { disabled?: boolean }
   )
 }
 
+function DirectorLyricsSheet({ disabled }: { disabled: boolean }) {
+  const lyrics = useStore(s => s.directorTypedLyrics)
+  const setLyrics = useStore(s => s.directorSetTypedLyrics)
+  return (
+    <div className="space-y-1">
+      <label htmlFor="director-typed-lyrics" className="text-[10px] text-text-muted uppercase tracking-wider block">
+        Lyrics
+      </label>
+      <textarea
+        id="director-typed-lyrics"
+        data-testid="director-typed-lyrics"
+        value={lyrics}
+        disabled={disabled}
+        rows={4}
+        placeholder="Optional. One line per lyric. Used instead of the transcript."
+        onChange={event => setLyrics(event.target.value)}
+        className="w-full bg-bg-secondary border border-border rounded px-2 py-1.5 text-xs text-text-primary resize-y focus:outline-none focus:border-accent-blue transition-colors disabled:opacity-50"
+      />
+      <p className="text-[9px] text-text-muted leading-snug">
+        Paste the real lyrics here when the description mixes them with scene notes. Leave this blank to use a lyrics section in the description, or the transcript.
+      </p>
+    </div>
+  )
+}
+
 function DirectorSetupPanel({ locked }: { locked: boolean }) {
   const skill = useStore(s => s.directorSkill)
   const autoMode = useStore(s => s.directorAutoMode)
@@ -1605,6 +1630,7 @@ function DirectorSetupPanel({ locked }: { locked: boolean }) {
       <DirectorAspectRatioSelector disabled={locked} />
       <DirectorResolutionSelector disabled={locked} />
       {skill === "music_video" && <DirectorMusicClipLength disabled={locked} />}
+      {skill === "music_video" && <DirectorLyricsSheet disabled={locked} />}
 
       <div className="pt-2 border-t border-border/50 space-y-1.5">
         <span className="text-[10px] text-text-muted uppercase tracking-wider block">Workflow</span>
@@ -3228,6 +3254,7 @@ type ShotReviewDraft = {
   windows: string[]
   keyframes: string[]
   negativePrompt: string
+  sungLyrics: string
   showImage: boolean
   showKeyframes: boolean
   showNegative: boolean
@@ -3267,6 +3294,8 @@ function ShotPromptReview({
         windows,
         keyframes,
         negativePrompt: plan.negative_prompt || '',
+        sungLyrics: plan._lah_sung_lyrics
+          || sungWordsForShot(plannedClips[index], analysis?.lyrics),
         showImage: usesShotImages && (Boolean(plan.image_prompt) || usesShotImages),
         showKeyframes: usesShotImages && keyframes.length > 0,
         showNegative: Boolean(plan.negative_prompt?.trim()),
@@ -3274,7 +3303,7 @@ function ShotPromptReview({
         imageLocked: !live && (rendered || hasImage),
       }
     }))
-  }, [drafts, live, pipelineStatus, plans, usesShotImages])
+  }, [analysis?.lyrics, drafts, live, pipelineStatus, plannedClips, plans, usesShotImages])
 
   const updateDraft = (index: number, patch: Partial<ShotReviewDraft>) => {
     setDrafts(current => current?.map((draft, draftIndex) => (
@@ -3294,6 +3323,7 @@ function ShotPromptReview({
             if (draft.showImage) payload.image_prompt = draft.imagePrompt
             if (draft.windows.length > 1) payload.window_prompts = draft.windows
             else payload.video_prompt = draft.videoPrompt
+            payload.sung_lyrics = draft.sungLyrics
             if (draft.showKeyframes) payload.keyframe_prompts = draft.keyframes
             if (draft.showNegative) payload.negative_prompt = draft.negativePrompt
             return payload
@@ -3313,6 +3343,7 @@ function ShotPromptReview({
           window_prompts?: string[]
           keyframe_prompts?: string[]
           negative_prompt?: string
+          sung_lyrics?: string
         } = {}
         if (draft.showImage && !draft.imageLocked && draft.imagePrompt !== (plan.image_prompt || '')) {
           update.image_prompt = draft.imagePrompt
@@ -3330,6 +3361,11 @@ function ShotPromptReview({
         }
         if (draft.showNegative && draft.negativePrompt !== (plan.negative_prompt || '')) {
           update.negative_prompt = draft.negativePrompt
+        }
+        const previousLyric = plan._lah_sung_lyrics
+          || sungWordsForShot(plannedClips[index], analysis?.lyrics)
+        if (!draft.videoLocked && draft.sungLyrics !== previousLyric) {
+          update.sung_lyrics = draft.sungLyrics
         }
         if (Object.keys(update).length > 0) await updateClipPrompt(pid, index, update)
       }
@@ -3349,7 +3385,7 @@ function ShotPromptReview({
           Review shot prompts
         </label>
         <p className="text-[10px] text-text-muted mt-1 leading-snug">
-          These are the words that will be sent to the image and video models. Change anything you want, then approve. Nothing is rendered until you do.
+          These are the words that will be sent to the image and video models. Change anything you want, then approve. Nothing is rendered until you do. The sung line is the corrected lyric for that moment. On LTX 2.5 and H3 the mouth still follows the song audio; if a prompt already quotes the line, your edit replaces that quote.
         </p>
       </div>
       {localError && (
@@ -3364,7 +3400,6 @@ function ShotPromptReview({
       <div className="space-y-2">
         {(drafts || []).map((draft, index) => {
           const clip = plannedClips[index]
-          const sung = sungWordsForShot(clip, analysis?.lyrics)
           const noun = isShortFilm ? 'Shot' : 'Clip'
           return (
             <div key={index} className="bg-bg-tertiary rounded-lg p-2 space-y-1.5">
@@ -3375,11 +3410,35 @@ function ShotPromptReview({
                   <span className="text-text-muted">Already rendered</span>
                 )}
               </div>
-              {sung && (
-                <p className="text-[10px] text-text-secondary leading-snug">
-                  <span className="text-text-muted">Sung lyrics: </span>{sung}
-                </p>
-              )}
+              <label className="block space-y-1">
+                <span className="text-[10px] text-text-muted">Sung lyrics</span>
+                <AutoResizeTextarea
+                  value={draft.sungLyrics}
+                  onChange={event => {
+                    const next = event.target.value
+                    const previous = draft.sungLyrics
+                    const patch: Partial<ShotReviewDraft> = { sungLyrics: next }
+                    if (previous && previous !== next) {
+                      if (draft.windows.length > 1) {
+                        const windows = draft.windows.map(windowPrompt => (
+                          windowPrompt.includes(previous)
+                            ? windowPrompt.split(previous).join(next)
+                            : windowPrompt
+                        ))
+                        patch.windows = windows
+                        patch.videoPrompt = windows.join('\n')
+                      } else if (draft.videoPrompt.includes(previous)) {
+                        patch.videoPrompt = draft.videoPrompt.split(previous).join(next)
+                      }
+                    }
+                    updateDraft(index, patch)
+                  }}
+                  rows={2}
+                  disabled={busy || draft.videoLocked}
+                  placeholder="Nothing sung in this shot"
+                  className="w-full bg-bg-secondary border border-border rounded px-2 py-1.5 text-xs text-text-primary resize-none focus:outline-none focus:border-accent-blue transition-colors disabled:opacity-60"
+                />
+              </label>
               {draft.showImage && (
                 <label className="block space-y-1">
                   <span className="text-[10px] text-text-muted">Image prompt</span>
