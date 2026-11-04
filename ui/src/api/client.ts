@@ -1359,6 +1359,8 @@ export interface DirectorV2PlanRequest extends DirectorTimelineOptions {
   story_description?: string
   clips?: unknown[]
   lyrics?: unknown[]
+  /** Music-video lyric sheet. Wins over the description and the transcript. */
+  typed_lyrics?: string
   bpm?: number
   reference_image_path?: string
   speaker_mappings?: Record<string, unknown>
@@ -2543,6 +2545,7 @@ export async function planClipPromptsAndImages(params: DirectorTimelineOptions &
   clips: import('../types').PlannedClip[]
   scene_description: string
   lyrics?: import('../types').LyricSegment[]
+  typed_lyrics?: string
   use_lyrics_context?: boolean
   bpm: number
   reference_image_path?: string | null

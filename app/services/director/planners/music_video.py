@@ -2240,12 +2240,35 @@ def _lah_extract_typed_lyrics(scene_description: str) -> list:
     return out if len(out) >= 4 else []
 
 
-def _lah_align_typed_lyrics(scene_description: str, lyrics):
-    """Replace Whisper's wording with the typed lyrics, keeping Whisper's timing."""
+def _lah_sheet_lines(typed_sheet) -> list:
+    """Lines from the separate Lyrics box. A heading or section tag is skipped."""
+    import re as _re
+    tag = _re.compile(r"^\s*\[[^\]]{1,40}\]\s*$")
+    heading = _re.compile(
+        r"^\s*(?:#+\s*)?(?:(?:song|typed)\s+)?lyrics?\s*:?\s*$",
+        _re.I,
+    )
+    lines = []
+    for raw in str(typed_sheet or "").splitlines():
+        stripped = raw.strip()
+        if not stripped or tag.match(stripped) or heading.match(stripped):
+            continue
+        lines.append(stripped)
+    return lines
+
+
+def _lah_align_typed_lyrics(scene_description: str, lyrics, typed_sheet=None):
+    """Replace Whisper's wording with the typed lyrics, keeping Whisper's timing.
+
+    A filled Lyrics box wins. Otherwise lyrics found in the brief are used.
+    If neither is present, Whisper is left as-is. ``MAESTRO_TYPED_LYRICS=0``
+    disables both.
+    """
     import difflib, re as _re
     if os.environ.get("MAESTRO_TYPED_LYRICS", "1") == "0" or not lyrics:
         return lyrics
-    typed = _lah_extract_typed_lyrics(scene_description)
+    explicit = _lah_sheet_lines(typed_sheet)
+    typed = explicit or _lah_extract_typed_lyrics(scene_description)
     segs = [l for l in lyrics if isinstance(l, dict) and str(l.get("text", "")).strip()]
     if not typed or not segs:
         return lyrics
@@ -2283,12 +2306,28 @@ def _lah_align_typed_lyrics(scene_description: str, lyrics):
             t0, t1 = wt[match[ti]]
             lo, hi = spans.get(li, (t0, t1))
             spans[li] = (min(lo, t0), max(hi, t1))
-    if len(spans) < max(2, len(typed) // 4):
-        print(f"[LyricsAlign] only {len(spans)}/{len(typed)} typed lines matched the transcript; keeping Whisper lyrics")
-        return lyrics
     first_vocal = float(segs[0].get("start", 0) or 0)
     last_vocal = float(segs[-1].get("end", 0) or 0)
     words_per_line = [max(1, len([w for w in l.split() if norm(w)])) for l in typed]
+    if len(spans) < max(2, len(typed) // 4):
+        if not explicit:
+            print(f"[LyricsAlign] only {len(spans)}/{len(typed)} typed lines matched the transcript; keeping Whisper lyrics")
+            return lyrics
+        # The Lyrics box is intentional. A harsh-vocal transcript may share
+        # almost no words with it, so spread the typed lines across the
+        # vocal span instead of throwing them away.
+        print(
+            f"[LyricsAlign] only {len(spans)}/{len(typed)} Lyrics-box lines "
+            "matched the transcript; keeping the typed words across the vocal span"
+        )
+        total_words = sum(words_per_line) or 1
+        cursor = first_vocal
+        width = max(last_vocal - first_vocal, 0.3 * len(typed))
+        spans = {}
+        for li, words in enumerate(words_per_line):
+            piece = width * words / total_words
+            spans[li] = (cursor, cursor + max(piece, 0.3))
+            cursor += piece
     out = []
     for li, line in enumerate(typed):
         if li in spans:
@@ -2546,7 +2585,9 @@ class MusicVideoPlanner(BasePlanner):
         self._use_lyrics_context = lyrics_context_enabled(kwargs.get("use_lyrics_context"))
         # Local AI Helper patch: prefer lyrics typed into the concept, timed by Whisper.
         try:
-            lyrics = _lah_align_typed_lyrics(scene_description, lyrics)
+            lyrics = _lah_align_typed_lyrics(
+                scene_description, lyrics, kwargs.get("typed_lyrics"),
+            )
         except Exception as _lah_exc:
             print(f"[LyricsAlign] skipped: {_lah_exc}")
         shot_image_policy = str(kwargs.get("shot_image_policy") or "")

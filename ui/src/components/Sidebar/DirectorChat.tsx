@@ -1554,6 +1554,31 @@ function DirectorResolutionSelector({ disabled = false }: { disabled?: boolean }
   )
 }
 
+function DirectorLyricsSheet({ disabled }: { disabled: boolean }) {
+  const lyrics = useStore(s => s.directorTypedLyrics)
+  const setLyrics = useStore(s => s.directorSetTypedLyrics)
+  return (
+    <div className="space-y-1">
+      <label htmlFor="director-typed-lyrics" className="text-[10px] text-text-muted uppercase tracking-wider block">
+        Lyrics
+      </label>
+      <textarea
+        id="director-typed-lyrics"
+        data-testid="director-typed-lyrics"
+        value={lyrics}
+        disabled={disabled}
+        rows={4}
+        placeholder="Optional. One line per lyric. Used instead of the transcript."
+        onChange={event => setLyrics(event.target.value)}
+        className="w-full bg-bg-secondary border border-border rounded px-2 py-1.5 text-xs text-text-primary resize-y focus:outline-none focus:border-accent-blue transition-colors disabled:opacity-50"
+      />
+      <p className="text-[9px] text-text-muted leading-snug">
+        Paste the real lyrics here when the description mixes them with scene notes. Leave this blank to use a lyrics section in the description, or the transcript.
+      </p>
+    </div>
+  )
+}
+
 function DirectorSetupPanel({ locked }: { locked: boolean }) {
   const skill = useStore(s => s.directorSkill)
   const autoMode = useStore(s => s.directorAutoMode)
@@ -1573,6 +1598,7 @@ function DirectorSetupPanel({ locked }: { locked: boolean }) {
       <DirectorAspectRatioSelector disabled={locked} />
       <DirectorResolutionSelector disabled={locked} />
       {skill === "music_video" && <DirectorMusicClipLength disabled={locked} />}
+      {skill === "music_video" && <DirectorLyricsSheet disabled={locked} />}
 
       <div className="pt-2 border-t border-border/50 space-y-1.5">
         <span className="text-[10px] text-text-muted uppercase tracking-wider block">Workflow</span>

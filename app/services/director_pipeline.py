@@ -6969,7 +6969,9 @@ def _run_planning_v2(pid: str, params: dict, pipeline_type: str):
         try:
             from services.director.planners.music_video import _lah_align_typed_lyrics
             corrected_lyrics = _lah_align_typed_lyrics(
-                scene_description, params.get("lyrics"),
+                scene_description,
+                params.get("lyrics"),
+                params.get("typed_lyrics"),
             )
             if isinstance(corrected_lyrics, list):
                 params["lyrics"] = corrected_lyrics
@@ -7129,6 +7131,7 @@ def _run_planning_v2(pid: str, params: dict, pipeline_type: str):
             "clips": planned_clips,
             "scene_description": scene_description,
             "lyrics": params.get("lyrics"),
+            "typed_lyrics": params.get("typed_lyrics"),
             "bpm": params.get("bpm", 120),
             "audio_vocals_path": params.get("audio_vocals_path"),
             "use_lyrics_context": params.get("use_lyrics_context") is True,

@@ -642,6 +642,32 @@ class LyricSyncTests(unittest.TestCase):
             lines,
         )
 
+    def test_lyrics_box_wins_over_the_brief_and_a_bad_transcript(self):
+        sheet = "\n".join([
+            "Real line one stays",
+            "Real line two stays",
+            "Real line three stays",
+            "Real line four stays",
+        ])
+        with _Env(MAESTRO_TYPED_LYRICS=None):
+            aligned = _lah_align_typed_lyrics(_TYPED_SCENE, _WHISPER, sheet)
+        self.assertEqual([row["text"] for row in aligned], sheet.splitlines())
+        self.assertEqual(aligned[0]["start"], 0.0)
+        self.assertGreater(aligned[-1]["end"], aligned[0]["start"])
+        one = _lah_align_typed_lyrics(
+            "A stage, with no lyric sheet in the description.",
+            _WHISPER,
+            "Only this real line",
+        )
+        self.assertEqual([row["text"] for row in one], ["Only this real line"])
+
+        with _Env(MAESTRO_TYPED_LYRICS="0"):
+            self.assertIs(_lah_align_typed_lyrics(_TYPED_SCENE, _WHISPER, sheet), _WHISPER)
+
+        with _Env(MAESTRO_TYPED_LYRICS=None):
+            from_brief = _lah_align_typed_lyrics(_TYPED_SCENE, _WHISPER, "  \n")
+        self.assertEqual(from_brief[0]["text"], "Alpha bravo charlie delta")
+
     def test_short_or_unmatched_typed_lyrics_leave_whisper_alone(self):
         self.assertEqual(_lah_extract_typed_lyrics("[Verse]\nonly three\nshort\nlines"), [])
         scene = "[Verse]\n" + "\n".join(f"completely different line {i}" for i in range(6))
