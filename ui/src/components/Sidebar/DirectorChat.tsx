@@ -23,6 +23,7 @@ import {
   supportsH3VaeUpsampling,
 } from '../../lib/h3VaeUpsampling'
 import type { DirectorPipelineType, DirectorShotImageGuidance, DirectorSkill, ModelOptions, ShortFilmCharacter, ShortFilmPath } from '../../types'
+import { directorCanEditSetupAndReplan, directorSetupIsLocked } from '../../lib/directorReplan'
 
 // AUDIO_ACCEPT lists both audio formats AND video formats. When a video
 // file is uploaded, the backend's /api/v1/upload-audio endpoint extracts
@@ -551,6 +552,8 @@ export function DirectorChat() {
   const shortFilmSetNarrative = useStore(s => s.shortFilmSetNarrative)
   const startDirectorPipeline = useStore(s => s.startDirectorPipeline)
   const pipelineStatus = useStore(s => s.pipelineStatus)
+  const pipelineId = useStore(s => s.pipelineId)
+  const sourcePipelineId = useStore(s => s.directorSourcePipelineId)
   const pipelinePhase = pipelineStatus?.phase
   const pipelineActive = Boolean(
     pipelineStatus && !['completed', 'failed', 'cancelled'].includes(pipelineStatus.status),
@@ -624,8 +627,26 @@ export function DirectorChat() {
   // Once prompts exist, controls reopen as the settings for the next immutable
   // revision. The active renderer keeps its frozen request, so adjusting a
   // LoRA/model while it runs can never mutate work already in flight.
-  const directorSetupLocked = currentIndex >= STEP_ORDER.indexOf('plan')
-    && step !== 'review_video'
+  const directorSetupLocked = directorSetupIsLocked(step)
+  const canEditSetupAndReplan = directorCanEditSetupAndReplan({
+    directorStep: step,
+    pipelineStatus,
+    pipelineId,
+    directorSourcePipelineId: sourcePipelineId,
+    directorLoading: loading,
+    isGenerating,
+    queueRunning: Boolean(directorQueue?.running),
+  })
+  const editSetupAndReplan = () => {
+    setChatInput(useStore.getState().directorSceneDescription)
+    setReopenShotReview(false)
+    reviseBrief()
+    // The description box stays on screen. Bring the model and reference
+    // setup, which lives at the top of the chat, back into view.
+    window.requestAnimationFrame(() => {
+      messagesRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
+    })
+  }
 
   const handleFile = useCallback((file: File) => {
     // Accept audio/* MIME OR video/* MIME (backend extracts the audio
@@ -1265,6 +1286,17 @@ export function DirectorChat() {
         {/* Video review step */}
         {atStep('review_video') && (
           <SystemBubble>
+            {canEditSetupAndReplan && (
+              <button
+                type="button"
+                data-testid="director-edit-setup-replan"
+                onClick={editSetupAndReplan}
+                title="Keeps song, description, references and settings; discards the current shot plan; the finished video stays in the gallery"
+                className="mb-2 w-full rounded-lg border border-border px-2 py-2 text-left text-[11px] text-text-secondary hover:border-accent-blue hover:text-text-primary"
+              >
+                Edit setup &amp; re-plan
+              </button>
+            )}
             <VideoPromptsReview
               clipPlans={clipPlans}
               plannedClips={plannedClips}
