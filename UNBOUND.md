@@ -103,6 +103,7 @@ python -m py_compile app/services/llm_service.py \
 python tests/test_unbound_local_fixes.py
 python tests/test_unbound_shot_review.py
 python tests/test_director_lyrics_context.py
+node tests/ui/director_replan.cjs
 ```
 
 Optional: `git fetch upstream dev && git push origin FETCH_HEAD:upstream-dev` to refresh the `upstream-dev` branch. Do not merge `dev` into `main` unless you mean to.
