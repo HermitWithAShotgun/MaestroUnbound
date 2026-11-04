@@ -1225,6 +1225,7 @@ export async function updateClipPrompt(pid: string, clipIndex: number, update: {
   window_prompts?: string[]
   keyframe_prompts?: string[]
   negative_prompt?: string
+  sung_lyrics?: string
 }): Promise<void> {
   const res = await fetch(`${BASE}/api/v1/director/pipelines/${encodeURIComponent(pid)}/clips/${clipIndex}/prompt`, {
     method: 'PUT',

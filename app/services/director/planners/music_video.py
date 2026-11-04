@@ -2204,21 +2204,39 @@ def _parse_performer_map(scene_description: str) -> dict[str, str]:
 
 # --- Local AI Helper patch: align lyrics typed into the concept to Whisper timing ---
 def _lah_extract_typed_lyrics(scene_description: str) -> list:
+    """Pull lyric lines out of a Director brief.
+
+    Accepts a Lyrics heading (with or without a colon, including "Song lyrics"),
+    a line that ends in "lyrics:", and [Verse]/[Chorus] tags anywhere in the
+    brief. Fewer than four lyric lines is treated as not a lyric sheet.
+    """
     import re as _re
     lines = [l.rstrip() for l in str(scene_description or "").splitlines()]
     tag = _re.compile(r"^\s*\[[^\]]{1,40}\]\s*$")
-    start = next((i for i, l in enumerate(lines) if tag.match(l)), None)
-    if start is None:
-        start = next((i + 1 for i, l in enumerate(lines)
-                      if _re.search(r"\blyrics?\b", l, _re.I) and l.strip().endswith(":")), None)
+    heading = _re.compile(
+        r"^\s*(?:#+\s*)?(?:(?:song|typed)\s+)?lyrics?\s*:?\s*$",
+        _re.I,
+    )
+    labeled = _re.compile(r"\blyrics?\b", _re.I)
+    start = None
+    for index, line in enumerate(lines):
+        if heading.match(line):
+            start = index + 1
+            break
+        if tag.match(line):
+            start = index
+            break
+        if labeled.search(line) and line.strip().endswith(":"):
+            start = index + 1
+            break
     if start is None:
         return []
     out = []
-    for l in lines[start:]:
-        s = l.strip()
-        if not s or tag.match(s):
+    for line in lines[start:]:
+        stripped = line.strip()
+        if not stripped or tag.match(stripped) or heading.match(stripped):
             continue
-        out.append(s)
+        out.append(stripped)
     return out if len(out) >= 4 else []
 
 

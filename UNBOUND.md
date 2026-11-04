@@ -64,7 +64,8 @@ No environment switch. The checkbox is the switch, and it defaults to off.
 ### Lyric sync and typed lyrics
 
 - When lyric guidance is on, each outline timeline item includes `sung_lyrics` for its own time window, and the outline prompt gets a `LYRIC SYNC` instruction so imagery from a line lands in the clip where it is sung. `app/services/director/lyrics_context.py` uses a matching sync-oriented `lyric_visual_policy`. `MAESTRO_LYRIC_SYNC=0` restores upstream's thematic-inspiration policy and omits `sung_lyrics`.
-- `_lah_align_typed_lyrics` replaces Whisper's wording with lyrics typed into the concept prompt, keeping Whisper's timing. It leaves the transcript alone when fewer than four typed lines are found or too few lines match. `MAESTRO_TYPED_LYRICS=0` disables it.
+- `_lah_align_typed_lyrics` replaces Whisper's wording with lyrics typed into the concept prompt, keeping Whisper's timing. It finds those lines after a `Lyrics` or `Song lyrics` heading, after a line ending in `lyrics:`, or from the first `[Verse]` / `[Chorus]` tag anywhere in the brief. It leaves the transcript alone when fewer than four typed lines are found or too few lines match. `MAESTRO_TYPED_LYRICS=0` disables it. The corrected lines are written back onto the run before planning finishes, so the shot-prompt review, the saved shot, and any later read of the transcript use them instead of the raw Whisper text.
+- In that review, each shot's sung line can be edited. Approve saves it with the prompts. If the video prompt already quotes the old line, the quote is updated to match. The line is not pasted into a prompt that did not quote it. On LTX 2.5 and H3 music videos the mouth follows the song audio, not the lyric string. The text still matters for the picture and for any words the prompt already contains.
 
 ### Download helper (not part of the app)
 

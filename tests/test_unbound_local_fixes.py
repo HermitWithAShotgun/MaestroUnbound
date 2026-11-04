@@ -620,6 +620,28 @@ class LyricSyncTests(unittest.TestCase):
         with _Env(MAESTRO_TYPED_LYRICS="0"):
             self.assertIs(_lah_align_typed_lyrics(_TYPED_SCENE, _WHISPER), _WHISPER)
 
+    def test_typed_lyrics_accept_a_heading_or_a_later_section_tag(self):
+        lines = [
+            "Alpha bravo charlie delta",
+            "Echo foxtrot golf hotel",
+            "India juliet kilo lima",
+            "Mike november oscar papa",
+        ]
+        self.assertEqual(
+            _lah_extract_typed_lyrics("A harsh metal song.\n\nLyrics\n" + "\n".join(lines)),
+            lines,
+        )
+        self.assertEqual(
+            _lah_extract_typed_lyrics("# Song lyrics\n" + "\n".join(lines)),
+            lines,
+        )
+        self.assertEqual(
+            _lah_extract_typed_lyrics(
+                "Open on the stage.\n\n[Chorus]\n" + "\n".join(lines)
+            ),
+            lines,
+        )
+
     def test_short_or_unmatched_typed_lyrics_leave_whisper_alone(self):
         self.assertEqual(_lah_extract_typed_lyrics("[Verse]\nonly three\nshort\nlines"), [])
         scene = "[Verse]\n" + "\n".join(f"completely different line {i}" for i in range(6))

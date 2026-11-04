@@ -15356,6 +15356,7 @@ export const useStore = create<AppState>((set, get) => ({
             clip.start !== currentTimeline[index]?.start
             || clip.end !== currentTimeline[index]?.end
             || clip.duration_frames !== currentTimeline[index]?.duration_frames
+            || (clip.sung_lyrics || '') !== (currentTimeline[index]?.sung_lyrics || '')
           ))
         )
         if (!preserveNextRevisionDraft && (plansChanged || timelineChanged)) {

@@ -132,6 +132,36 @@ class ShotReviewTests(unittest.TestCase):
         self.assertEqual(plans[0]["video_prompt"], "first part, slower\nsecond part")
         self.assertTrue(plans[0]["_director_prompt_user_edited"])
 
+    def test_reviewed_lyric_replaces_a_quoted_line_and_the_saved_transcript(self):
+        plans = [_plan(video_prompt="She sings follow the light while the camera pushes in.")]
+        clips = [{"start": 0.0, "end": 2.0, "sung_lyrics": "follow the light"}]
+        lyrics = [{"start": 0.0, "end": 2.0, "text": "follow the light", "speaker": "lead"}]
+        changed = pipeline._lah_apply_reviewed_shot_prompts(
+            plans,
+            [{"sung_lyrics": "follow the light home", "video_prompt": plans[0]["video_prompt"]}],
+            planned_clips=clips,
+            lyrics=lyrics,
+        )
+        self.assertEqual(changed, 1)
+        self.assertEqual(clips[0]["sung_lyrics"], "follow the light home")
+        self.assertIn("follow the light home", plans[0]["video_prompt"])
+        self.assertNotIn("sings follow the light while", plans[0]["video_prompt"])
+        self.assertTrue(plans[0]["_director_prompt_user_edited"])
+        self.assertEqual(plans[0]["_lah_sung_lyrics"], "follow the light home")
+        self.assertEqual(lyrics[0]["text"], "follow the light home")
+
+    def test_a_lyric_edit_does_not_invent_a_quote(self):
+        plans = [_plan(video_prompt="The camera circles the singer.")]
+        clips = [{"start": 0.0, "end": 2.0, "sung_lyrics": "follow the light"}]
+        pipeline._lah_apply_reviewed_shot_prompts(
+            plans,
+            [{"sung_lyrics": "follow the light home"}],
+            planned_clips=clips,
+        )
+        self.assertEqual(plans[0]["video_prompt"], "The camera circles the singer.")
+        self.assertEqual(clips[0]["sung_lyrics"], "follow the light home")
+        self.assertFalse(plans[0].get("_director_prompt_user_edited"))
+
     def test_sung_lyrics_follow_the_shot_window(self):
         clips = [{"start": 0, "end": 2}, {"start": 2, "end": 4}, {"start": 4, "end": 6}]
         lyrics = [
