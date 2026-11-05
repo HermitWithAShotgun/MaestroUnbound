@@ -11724,9 +11724,14 @@ async def director_v2_plan(request: Request):
                 )
             )
 
+        review_clips = body.get("clips") if isinstance(body.get("clips"), list) else []
+        if str(body.get("skill_type") or body.get("pipeline_type") or "music_video") == "music_video":
+            from services.director_pipeline import _lah_apply_shot_sung_lyrics
+            body.setdefault("pipeline_type", "music_video")
+            _lah_apply_shot_sung_lyrics(review_clips, clip_plans, body)
         return {
             "clip_plans": clip_plans,
-            "planned_clips": body.get("clips", []),
+            "planned_clips": review_clips,
             "production_plan": plan.to_dict(),
             "skill_type": skill_type,
         }

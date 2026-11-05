@@ -1012,6 +1012,8 @@ export interface PipelineStatus {
     window_prompts?: string[]
     keyframe_prompts?: string[]
     negative_prompt?: string
+    /** Lyric slice for this shot. The full pasted sheet is not repeated here. */
+    _lah_sung_lyrics?: string
   }>
   /** Per-shot video filenames. An empty string means that shot has not rendered. */
   clip_videos?: string[]

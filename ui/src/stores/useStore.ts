@@ -2645,6 +2645,8 @@ async function _buildDirectorRestorePatch(
           ...(typeof raw.image_source === 'string' ? { image_source: raw.image_source } : {}),
           ...(typeof raw.negative_prompt === 'string' && raw.negative_prompt
             ? { negative_prompt: raw.negative_prompt } : {}),
+          ...(typeof raw._lah_sung_lyrics === 'string' && raw._lah_sung_lyrics
+            ? { _lah_sung_lyrics: raw._lah_sung_lyrics } : {}),
         }
       }) as ClipPlan[]
     : (Array.isArray(ui.directorClipPlans) ? ui.directorClipPlans as ClipPlan[] : [])
@@ -16415,17 +16417,28 @@ export const useStore = create<AppState>((set, get) => ({
         // must not overwrite prompt or scene-image edits the user is making
         // while that render continues in the background.
         const awaitingShotReview = status.status === 'paused' && status.pause_reason === 'awaiting_review'
-        // The review screen keeps its own draft. Keep filling an empty list
-        // so the first paused poll can show the prompts, then leave it alone.
-        const preserveNextRevisionDraft = get().directorStep === 'review_video'
-          || (awaitingShotReview && get().directorClipPlans.length > 0)
         const currentPlans = get().directorClipPlans
         const currentTimeline = get().directorPlannedClips
+        // Review can open after the chat is already on the video step, which
+        // used to keep the pre-plan timeline and drop each shot's lyric slice.
+        const lyricSyncNeeded = awaitingShotReview && Boolean(status.clip_plans?.length) && (
+          currentPlans.length !== status.clip_plans.length
+          || status.clip_plans.some((plan, index) => (
+            (plan._lah_sung_lyrics || '') !== (currentPlans[index]?._lah_sung_lyrics || '')
+          ))
+        )
+        // The review screen keeps its own draft. Keep filling an empty list
+        // so the first paused poll can show the prompts, then leave it alone.
+        const preserveNextRevisionDraft = !lyricSyncNeeded && (
+          get().directorStep === 'review_video'
+          || (awaitingShotReview && get().directorClipPlans.length > 0)
+        )
         const plansChanged = Boolean(status.clip_plans?.length) && (
           currentPlans.length !== status.clip_plans.length
           || status.clip_plans.some((plan, index) => (
             plan.video_prompt !== currentPlans[index]?.video_prompt
             || plan.image_prompt !== currentPlans[index]?.image_prompt
+            || (plan._lah_sung_lyrics || '') !== (currentPlans[index]?._lah_sung_lyrics || '')
           ))
         )
         const timelineChanged = Boolean(status.planned_clips?.length) && (

@@ -2144,6 +2144,8 @@ export interface PipelineClipState {
   tag: 'good' | 'needs_work' | null
   image_gen_time_sec: number | null
   video_gen_time_sec: number | null
+  /** Saved per-shot lyric slice. Absent on pipelines written before it was stored. */
+  _lah_sung_lyrics?: string
 }
 
 export interface PipelineLlmPass {

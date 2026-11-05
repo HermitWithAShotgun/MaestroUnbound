@@ -178,6 +178,71 @@ class ShotReviewTests(unittest.TestCase):
         pipeline._lah_attach_sung_lyrics(clips, lyrics)
         self.assertEqual(clips[0]["sung_lyrics"], "kept")
 
+    def test_typed_lyrics_are_sliced_onto_each_shot(self):
+        lines = [
+            "Purple submarines carry cinnamon clocks",
+            "Yellow taxis argue with the rain",
+            "Silver foxes borrow borrowed socks",
+            "Quiet thunder signs the windowpane",
+            "Hold the lantern higher than the tide",
+            "Count the sparks before they hide",
+            "Leave a light along the river side",
+            "Sing it back when morning arrives",
+        ]
+        sheet = "\n".join(lines)
+        # Each transcript window repeats the whole paste. Matching that text
+        # used to pin every typed line in the first window, and the review
+        # then showed the entire sheet on a shot.
+        whisper = [
+            {"start": index * 10.0, "end": (index + 1) * 10.0, "text": sheet, "speaker": "lead"}
+            for index in range(8)
+        ]
+        clips = [{"start": index * 10.0, "end": (index + 1) * 10.0} for index in range(8)]
+        plans = [{} for _ in clips]
+        params = {
+            "pipeline_type": "music_video",
+            "scene_description": "A stage performance.",
+            "lyrics": whisper,
+            "typed_lyrics": sheet,
+        }
+        pipeline._lah_apply_shot_sung_lyrics(clips, plans, params)
+        full = " ".join(lines)
+        self.assertIn(lines[0], clips[0]["sung_lyrics"])
+        self.assertNotIn(lines[-1], clips[0]["sung_lyrics"])
+        self.assertIn(lines[-1], clips[-1]["sung_lyrics"])
+        self.assertNotIn(lines[0], clips[-1]["sung_lyrics"])
+        for clip, plan in zip(clips, plans):
+            self.assertNotEqual(clip.get("sung_lyrics"), full)
+            self.assertNotIn(full, clip.get("sung_lyrics") or "")
+            self.assertEqual(plan.get("_lah_sung_lyrics"), clip.get("sung_lyrics"))
+            self.assertLess(len(clip["sung_lyrics"]), len(full))
+
+    def test_one_block_paste_is_divided_across_shots(self):
+        lines = [
+            "Purple submarines carry cinnamon clocks",
+            "Yellow taxis argue with the rain",
+            "Silver foxes borrow borrowed socks",
+            "Quiet thunder signs the windowpane",
+        ]
+        sheet = " ".join(lines)
+        whisper = [{"start": 0.0, "end": 40.0, "text": "unrelated vocal noise here", "speaker": "lead"}]
+        clips = [{"start": index * 10.0, "end": (index + 1) * 10.0} for index in range(4)]
+        plans = [{} for _ in clips]
+        params = {
+            "pipeline_type": "music_video",
+            "scene_description": "A stage performance.",
+            "lyrics": whisper,
+            "typed_lyrics": sheet,
+        }
+        pipeline._lah_apply_shot_sung_lyrics(clips, plans, params)
+        self.assertTrue(clips[0]["sung_lyrics"])
+        self.assertNotEqual(clips[0]["sung_lyrics"], sheet)
+        self.assertNotEqual(clips[-1]["sung_lyrics"], sheet)
+        self.assertNotEqual(clips[0]["sung_lyrics"], clips[-1]["sung_lyrics"])
+        for clip in clips:
+            self.assertNotIn(sheet, clip.get("sung_lyrics") or "")
+            self.assertLess(len(clip["sung_lyrics"]), len(sheet))
+
     def test_negative_prompt_is_sent_only_when_a_shot_has_one(self):
         self.assertEqual(pipeline._lah_shot_negative_prompt({}), "")
         self.assertEqual(pipeline._lah_shot_negative_prompt({"negative_prompt": "  blur  "}), "blur")
