@@ -658,7 +658,6 @@ class TestDirectorCancellation(unittest.TestCase):
                 pid, params, plans, out_dir=self.temp_dir.name,
             )
 
-        anchor_path = os.path.join(self.temp_dir.name, "anchor.jpg")
         self.assertEqual(submitted[0]["image_refs"], [character_ref])
         self.assertNotIn(location_ref, submitted[0]["image_refs"])
         self.assertIn(
@@ -667,10 +666,10 @@ class TestDirectorCancellation(unittest.TestCase):
         self.assertIn(
             "definitive identity and appearance source", submitted[0]["prompt"],
         )
-        self.assertEqual(
-            submitted[1]["image_refs"],
-            [anchor_path, character_ref, location_ref],
-        )
+        # The shot is an empty platform. Mara's photo and the identity
+        # anchor built from it do not condition that frame. The location
+        # photo has no label, so it still does.
+        self.assertEqual(submitted[1]["image_refs"], [location_ref])
 
     def test_user_reference_skips_generated_anchor(self):
         pid = "pipe-user-reference"

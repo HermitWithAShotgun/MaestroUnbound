@@ -2527,49 +2527,68 @@ def _rerun_clip_image_impl(out_dir: str, pid: str, clip_index: int, prompt_overr
     clip_out_dir = os.path.dirname(pipeline_file) if pipeline_file else out_dir
 
     user_ref_path = state.get("reference_image_path") or ""
-    ref_path = user_ref_path if os.path.isfile(user_ref_path) else ""
+    user_ref_path = user_ref_path if os.path.isfile(user_ref_path) else ""
     persisted_anchor = state.get("generated_reference_image_filename") or ""
+    anchor_path = ""
     anchor_to_persist = ""
     if (
-        not ref_path
-        and persisted_anchor
+        persisted_anchor
         and os.path.basename(persisted_anchor) == persisted_anchor
     ):
         candidate = os.path.join(clip_out_dir, persisted_anchor)
         if os.path.isfile(candidate):
-            ref_path = candidate
+            anchor_path = candidate
 
-    # Backward-compatible recovery for pipelines saved before generated
-    # anchors were persisted: a valid first clip image is the safest visual
-    # identity reference available.
-    if not ref_path:
-        for saved_clip in clips:
-            saved_start = saved_clip.get("start_image_filename") or ""
-            if not saved_start or os.path.basename(saved_start) != saved_start:
-                continue
-            candidate = os.path.join(clip_out_dir, saved_start)
-            if os.path.isfile(candidate):
-                ref_path = candidate
-                anchor_to_persist = saved_start
-                break
+    ref_params = _director_ref_params_from_state(state)
+    featured_characters = _director_shot_character_refs(clip, ref_params)
+    featured_locations = _director_shot_location_refs(clip, ref_params)
+    character_refs_present = any(
+        path and os.path.isfile(path)
+        for path in (ref_params.get("character_ref_paths") or [])
+    )
 
-    # Build refs: main + character + location
+    style_ref = ""
+    if user_ref_path:
+        style_ref = user_ref_path
+    elif character_refs_present:
+        # The saved anchor was built from the character photo. Use it only
+        # when this shot features that person. Do not borrow another clip's
+        # start frame as a face for everyone.
+        if anchor_path and featured_characters:
+            style_ref = anchor_path
+    else:
+        style_ref = anchor_path
+        # Backward-compatible recovery for pipelines saved before generated
+        # anchors were persisted: a valid first clip image is the safest visual
+        # identity reference available when no character photo can leak.
+        if not style_ref:
+            for saved_clip in clips:
+                saved_start = saved_clip.get("start_image_filename") or ""
+                if not saved_start or os.path.basename(saved_start) != saved_start:
+                    continue
+                candidate = os.path.join(clip_out_dir, saved_start)
+                if os.path.isfile(candidate):
+                    style_ref = candidate
+                    anchor_to_persist = saved_start
+                    break
+
     all_refs = []
     seen_refs = set()
-    if ref_path:
-        resolved_ref = os.path.normcase(os.path.realpath(ref_path))
-        seen_refs.add(resolved_ref)
-        all_refs.append(ref_path)
-    for cp in (state.get("character_ref_paths") or []):
-        resolved = os.path.normcase(os.path.realpath(cp)) if cp else ""
-        if cp and os.path.isfile(cp) and resolved not in seen_refs:
-            seen_refs.add(resolved)
-            all_refs.append(cp)
-    for lp in (state.get("location_ref_paths") or []):
-        resolved = os.path.normcase(os.path.realpath(lp)) if lp else ""
-        if lp and os.path.isfile(lp) and resolved not in seen_refs:
-            seen_refs.add(resolved)
-            all_refs.append(lp)
+
+    def _add_rerun_ref(path: str) -> None:
+        if not path or not os.path.isfile(path):
+            return
+        resolved = os.path.normcase(os.path.realpath(path))
+        if resolved in seen_refs:
+            return
+        seen_refs.add(resolved)
+        all_refs.append(path)
+
+    _add_rerun_ref(style_ref)
+    for cp in featured_characters:
+        _add_rerun_ref(cp)
+    for lp in featured_locations:
+        _add_rerun_ref(lp)
     all_refs = _limit_director_image_refs(
         image_model,
         all_refs,
@@ -2585,8 +2604,8 @@ def _rerun_clip_image_impl(out_dir: str, pid: str, clip_index: int, prompt_overr
         "num_inference_steps": image_params.get("num_inference_steps", 8),
         "guidance_scale": image_params.get("guidance_scale", 1),
         # A legacy no-reference pipeline must bootstrap with plain T2I.  Once
-        # this image is saved below it becomes the durable anchor for every
-        # later clip rerun.
+        # this image is saved below it becomes the durable style anchor for
+        # later clip reruns. A character photo is not that anchor.
         "video_prompt_type": _director_image_prompt_type(image_model, all_refs),
         "resolution": image_params.get("resolution", "1280x720"),
         "seed": _director_stable_seed(pid),
@@ -2619,7 +2638,12 @@ def _rerun_clip_image_impl(out_dir: str, pid: str, clip_index: int, prompt_overr
             "Start-image generation completed without a recorded output."
         )
 
-    if not ref_path:
+    if (
+        not user_ref_path
+        and not anchor_path
+        and not anchor_to_persist
+        and (not character_refs_present or featured_characters)
+    ):
         anchor_to_persist = new_filename
 
     # Update the saved pipeline state
@@ -6762,9 +6786,10 @@ def _run_pipeline(pid: str, resume: bool = False):
         # ── Phase 2: Generate Start Images ──────────────────────────────
         # Generate start images only when the selected model/policy uses them.
         # When no reference image was provided in that workflow,
-        # _run_image_generation creates an establishing/anchor image first and
-        # adopts it as the shared reference, so every clip shares a look —
-        # instead of skipping image gen and going straight to text-to-video.
+        # _run_image_generation creates an establishing image first. That
+        # image is the shared style reference when it was not built from a
+        # character photo. A character anchor conditions only the shots that
+        # feature that person.
         if requires_shot_images:
             _update_pipeline(pid, phase="generating_images",
                              progress={"current": 0, "total": len(clip_plans), "message": "Generating start images...", "step": 0, "total_steps": 0})
@@ -7766,6 +7791,354 @@ def _run_planning_legacy(pid: str, params: dict, pipeline_type: str):
 
 # ── Image Generation Phase ──────────────────────────────────────────────
 
+_GENERIC_REFERENCE_LABEL_RE = re.compile(
+    r"^(?:unlabeled\s+)?(?:character|location|person|people|subject|"
+    r"reference|ref|extra|man|woman|boy|girl|child|guy|lady|male|female)"
+    r"(?:\s+\d+)?$",
+    re.IGNORECASE,
+)
+_IMAGE_ORDINAL_WORDS = (
+    "one", "two", "three", "four", "five",
+    "six", "seven", "eight", "nine", "ten",
+)
+_IMAGE_POSITION_WORDS = (
+    "first", "second", "third", "fourth", "fifth",
+    "sixth", "seventh", "eighth", "ninth", "tenth",
+)
+_SOLE_CHARACTER_ANCHOR_RE = re.compile(
+    r"\b(?:from|in)\s+the\s+reference\s+(?:image|photo|picture)\b",
+    re.IGNORECASE,
+)
+_REFERENCE_STYLE_SUFFIX_RE = re.compile(
+    r"preserve character identity, attire, body attributes, and the art "
+    r"style of the reference image\.?",
+    re.IGNORECASE,
+)
+
+
+def _director_ref_params_from_state(state: dict) -> dict:
+    """Labels and character cards live on the saved request; paths may be flattened."""
+
+    snapshot = state.get("_params_snapshot")
+    params = dict(snapshot) if isinstance(snapshot, dict) else {}
+    for key in (
+        "reference_image_path",
+        "character_ref_paths",
+        "location_ref_paths",
+    ):
+        if key in state:
+            params[key] = state.get(key)
+    for key in (
+        "character_ref_labels",
+        "location_ref_labels",
+        "characters",
+    ):
+        value = state.get(key)
+        if value:
+            params[key] = value
+    return params
+
+
+def _director_reference_alias(value: object) -> str:
+    """A label specific enough to identify one uploaded reference."""
+
+    text = " ".join(str(value or "").split())
+    if len(text) < 3 or _GENERIC_REFERENCE_LABEL_RE.fullmatch(text):
+        return ""
+    return text
+
+
+def _director_phrase_in_text(text: str, phrase: str) -> bool:
+    if not text or not phrase:
+        return False
+    return re.search(
+        rf"(?<!\w){re.escape(phrase)}(?!\w)",
+        text,
+        re.IGNORECASE,
+    ) is not None
+
+
+def _director_plan_items(plan: dict, key: str) -> list:
+    value = plan.get(key) if isinstance(plan, dict) else None
+    return value if isinstance(value, list) else []
+
+
+def _director_shot_subjects(plan: dict) -> list[dict]:
+    """Cast already stored on the shot, whichever planner field survived."""
+
+    subjects: list[dict] = []
+    for key in (
+        "_director_subjects_on_screen",
+        "subjects_on_screen",
+        "cast_ids",
+    ):
+        for item in _director_plan_items(plan, key):
+            if isinstance(item, dict):
+                subjects.append(item)
+            elif isinstance(item, str) and item.strip():
+                subjects.append({"visual_description": item.strip()})
+        if subjects:
+            return subjects
+    return []
+
+
+def _director_shot_image_text(plan: dict) -> str:
+    """Image-side text, without the polish suffix that names a style reference."""
+
+    parts: list[str] = []
+    if isinstance(plan, dict):
+        prompt = plan.get("image_prompt")
+        if isinstance(prompt, str):
+            parts.append(prompt)
+    for item in _director_plan_items(plan, "keyframe_prompts"):
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, dict):
+            parts.append(str(
+                item.get("prompt") or item.get("image_prompt") or ""
+            ))
+    for subject in _director_shot_subjects(plan):
+        visual = subject.get("visual_description")
+        if isinstance(visual, str):
+            parts.append(visual)
+    text = "\n".join(parts)
+    return _REFERENCE_STYLE_SUFFIX_RE.sub(" ", text)
+
+
+def _director_shot_identity_tokens(plan: dict) -> set[str]:
+    tokens: set[str] = set()
+    for subject in _director_shot_subjects(plan):
+        for key in ("character_id", "speaker_name", "speaker_id", "id"):
+            value = subject.get(key)
+            if isinstance(value, str) and value.strip():
+                tokens.add(value.strip().casefold())
+    for key in ("_director_dialogue_beats", "dialogue_beats"):
+        for beat in _director_plan_items(plan, key):
+            if not isinstance(beat, dict):
+                continue
+            for field in ("speaker_id", "speaker_name"):
+                value = beat.get(field)
+                if isinstance(value, str) and value.strip():
+                    tokens.add(value.strip().casefold())
+    return tokens
+
+
+def _director_image_ordinal_map(params: dict) -> dict[tuple[str, int], int]:
+    """Planner image order: main ref, then character refs, then location refs."""
+
+    ordinals: dict[tuple[str, int], int] = {}
+    number = 1
+    main = str((params or {}).get("reference_image_path") or "").strip()
+    if main and os.path.isfile(main):
+        ordinals[("main", 0)] = number
+        number += 1
+    for kind, key in (
+        ("character", "character_ref_paths"),
+        ("location", "location_ref_paths"),
+    ):
+        for index, path in enumerate((params or {}).get(key) or []):
+            if path and os.path.isfile(path):
+                ordinals[(kind, index)] = number
+                number += 1
+    return ordinals
+
+
+def _director_text_names_image_ordinal(text: str, ordinal: int) -> bool:
+    if ordinal < 1 or not text:
+        return False
+    patterns = [rf"\b(?:image|picture|photo)\s+{ordinal}\b"]
+    if ordinal <= len(_IMAGE_ORDINAL_WORDS):
+        word = _IMAGE_ORDINAL_WORDS[ordinal - 1]
+        position = _IMAGE_POSITION_WORDS[ordinal - 1]
+        patterns.append(rf"\b(?:image|picture|photo)\s+{word}\b")
+        patterns.append(rf"\b{position}\s+(?:image|picture|photo)\b")
+    return any(
+        re.search(pattern, text, re.IGNORECASE) for pattern in patterns
+    )
+
+
+def _director_text_names_character_slot(text: str, index: int) -> bool:
+    """Character-ref slot numbers are 1-based and independent of the main image."""
+
+    number = index + 1
+    patterns = (
+        rf"\bcharacter\s+ref(?:erence)?\s+{number}\b",
+        rf"\bchar(?:acter)?[_\s-]?{index}\b",
+    )
+    return any(re.search(pattern, text, re.IGNORECASE) for pattern in patterns)
+
+
+def _director_character_aliases(params: dict, index: int, label: str) -> list[str]:
+    aliases: list[str] = []
+    label_alias = _director_reference_alias(label)
+    if label_alias:
+        aliases.append(label_alias)
+    characters = (params or {}).get("characters") or []
+    if index < len(characters) and isinstance(characters[index], dict):
+        character = characters[index]
+        for key in ("name", "display_name", "id"):
+            alias = _director_reference_alias(character.get(key))
+            if alias and alias not in aliases:
+                aliases.append(alias)
+    return aliases
+
+
+def _director_shot_character_refs(plan: dict, params: dict) -> list[str]:
+    """Character photos that this shot's cast or image prompt actually uses.
+
+    A reference uploaded only in the character slot is an identity image for
+    that person. Shots whose cast id, label, or image prompt does not name
+    that person are generated without the face. ``char_N`` follows the
+    planner's character-card order, which is also character-ref order.
+    """
+
+    if not isinstance(plan, dict) or not isinstance(params, dict):
+        return []
+    paths = list(params.get("character_ref_paths") or [])
+    labels = list(params.get("character_ref_labels") or [])
+    existing = [
+        (index, path)
+        for index, path in enumerate(paths)
+        if path and os.path.isfile(path)
+    ]
+    if not existing:
+        return []
+    image_text = _director_shot_image_text(plan)
+    tokens = _director_shot_identity_tokens(plan)
+    ordinals = _director_image_ordinal_map(params)
+    selected: list[str] = []
+    for index, path in existing:
+        label = labels[index] if index < len(labels) else ""
+        aliases = _director_character_aliases(params, index, str(label or ""))
+        slot_ids = {
+            f"char_{index}",
+            f"character_{index}",
+            f"character {index + 1}",
+            f"character_ref_{index + 1}",
+        }
+        identity_hit = any(token in tokens for token in (
+            value.casefold() for value in (*slot_ids, *aliases)
+        ))
+        text_hit = any(
+            _director_phrase_in_text(image_text, alias) for alias in aliases
+        ) or _director_text_names_character_slot(image_text, index)
+        ordinal = ordinals.get(("character", index))
+        if ordinal and _director_text_names_image_ordinal(image_text, ordinal):
+            text_hit = True
+        sole_anchor = (
+            len(existing) == 1
+            and _SOLE_CHARACTER_ANCHOR_RE.search(image_text) is not None
+        )
+        # Labels, character ids, "character ref N", and "from the reference
+        # image" (one character photo) are the planner's existing signals.
+        # A shot with none of them is prompt-only for this face.
+        if identity_hit or text_hit or sole_anchor:
+            selected.append(path)
+    return selected
+
+
+def _director_shot_location_ids(plan: dict) -> list[str]:
+    found: list[str] = []
+    if not isinstance(plan, dict):
+        return found
+    for key in ("_director_location_id", "location_id", "long_form_location_id"):
+        value = plan.get(key)
+        if isinstance(value, str) and value.strip():
+            found.append(value.strip())
+    metadata = plan.get("metadata")
+    if isinstance(metadata, dict):
+        for key in ("long_form_location_id", "location_id"):
+            value = metadata.get(key)
+            if isinstance(value, str) and value.strip():
+                found.append(value.strip())
+    return found
+
+
+def _director_shot_location_text(plan: dict) -> str:
+    parts: list[str] = []
+    if isinstance(plan, dict):
+        for key in (
+            "_director_environment",
+            "environment",
+            "image_prompt",
+            "scene_goal",
+        ):
+            value = plan.get(key)
+            if isinstance(value, str):
+                parts.append(value)
+    return "\n".join(parts)
+
+
+def _director_location_label_matches(
+    label: str,
+    text: str,
+    location_ids: list[str],
+) -> bool:
+    if not label:
+        return False
+    if _director_phrase_in_text(text, label):
+        return True
+    folded = label.casefold()
+    for location_id in location_ids:
+        identity = location_id.casefold()
+        if identity == folded or _director_phrase_in_text(location_id, label):
+            return True
+    return False
+
+
+def _director_shot_location_refs(plan: dict, params: dict) -> list[str]:
+    """Location photos for this shot.
+
+    A labeled location is used only when the shot's location id, environment,
+    or image prompt names that label. Ordinary clip plans often have no
+    location id. In that case every location reference still conditions the
+    shot, which is the previous behavior. A shot that names a location id
+    matching none of the labels is generated without those location images.
+    Unlabeled location references cannot be told apart, so they stay on
+    every shot.
+    """
+
+    if not isinstance(plan, dict) or not isinstance(params, dict):
+        return []
+    paths = list(params.get("location_ref_paths") or [])
+    labels = list(params.get("location_ref_labels") or [])
+    existing = [
+        (index, path)
+        for index, path in enumerate(paths)
+        if path and os.path.isfile(path)
+    ]
+    if not existing:
+        return []
+    described = []
+    for index, path in existing:
+        label = _director_reference_alias(
+            labels[index] if index < len(labels) else ""
+        )
+        if label:
+            described.append((index, path, label))
+    if not described:
+        return [path for _index, path in existing]
+
+    text = _director_shot_location_text(plan)
+    location_ids = _director_shot_location_ids(plan)
+    ordinals = _director_image_ordinal_map(params)
+    image_text = _director_shot_image_text(plan)
+    matched = [
+        path
+        for index, path, label in described
+        if _director_location_label_matches(label, text, location_ids)
+        or _director_text_names_image_ordinal(
+            image_text,
+            ordinals.get(("location", index), 0),
+        )
+    ]
+    if matched:
+        return matched
+    if location_ids:
+        return []
+    return [path for _index, path in existing]
+
+
 def _run_image_generation(pid: str, params: dict, clip_plans: list[dict], out_dir: str = None, workspace: str = None) -> tuple[list[str], list[list[str]]]:
     """Generate start images and keyframe images per clip.
 
@@ -7868,6 +8241,12 @@ def _run_image_generation(pid: str, params: dict, clip_plans: list[dict], out_di
     if not out_dir:
         out_dir = _wgp.save_path
 
+    # A file the user uploaded in the general/main slot is a style reference
+    # for every shot. A generated anchor is resolved below and is not one.
+    user_style_ref = (
+        ref_image_path if ref_image_path and os.path.isfile(ref_image_path) else ""
+    )
+
     # Resume and Dashboard repairs can carry a generated anchor even though
     # the user-facing reference path is intentionally still empty.
     if not (ref_image_path and os.path.isfile(ref_image_path)):
@@ -7891,8 +8270,11 @@ def _run_image_generation(pid: str, params: dict, clip_plans: list[dict], out_di
     valid_location_refs = [
         p for p in location_ref_paths if p and os.path.isfile(p)
     ]
-    extra_refs = valid_character_refs + valid_location_refs
-    print(f"[Pipeline {pid}] Image refs: main={ref_image_path}, chars={len(character_ref_paths)}, locs={len(location_ref_paths)}, extra_valid={len(extra_refs)}")
+    print(
+        f"[Pipeline {pid}] Image refs: main={ref_image_path}, "
+        f"chars={len(character_ref_paths)}, locs={len(location_ref_paths)}, "
+        f"extra_valid={len(valid_character_refs) + len(valid_location_refs)}"
+    )
 
     # Count total images to generate (start images + keyframes)
     total_images = len(clip_plans)
@@ -7936,9 +8318,9 @@ def _run_image_generation(pid: str, params: dict, clip_plans: list[dict], out_di
             prompt = _style_prefix + prompt
         all_refs = []
         seen_refs = set()
-        selected_extra_refs = (
-            extra_refs if supplemental_refs is None else supplemental_refs
-        )
+        # supplemental_refs is the per-shot set. Omitting it must not fall
+        # back to every character and location photo.
+        selected_extra_refs = list(supplemental_refs or [])
         for candidate in [source_ref] + (
             selected_extra_refs if include_extra_refs else []
         ):
@@ -7989,10 +8371,11 @@ def _run_image_generation(pid: str, params: dict, clip_plans: list[dict], out_di
         image_count += 1
         return output_files[0]
 
-    # If no reference image was provided, generate a single establishing /
-    # "anchor" image from the scene description and adopt it as the shared
-    # reference, so every clip's start image keeps a consistent look instead of
-    # each being generated independently with no visual through-line.
+    # If no reference image was provided, generate one establishing image.
+    # With no character references it remains the shared style reference for
+    # every shot. When character references exist, that anchor is an identity
+    # image and is later passed only to shots that feature one of those
+    # people. Other shots stay prompt-only or location-only.
     if not (ref_image_path and os.path.isfile(ref_image_path)):
         scene_desc = (params.get("scene_description") or "").strip()
         first_shot_prompt = (
@@ -8072,18 +8455,63 @@ def _run_image_generation(pid: str, params: dict, clip_plans: list[dict], out_di
         )
         print(f"[Pipeline {pid}] Adopted establishing image as shared reference: {anchor_file}")
 
+    # A character-conditioned anchor is not a general style plate. Shots that
+    # do not feature the referenced person must not be edited from that face.
+    character_anchor_ref = ""
+    if (
+        not user_style_ref
+        and valid_character_refs
+        and ref_image_path
+        and os.path.isfile(ref_image_path)
+    ):
+        character_anchor_ref = ref_image_path
+
+    def _style_ref_for_shot(plan: dict) -> str:
+        if user_style_ref:
+            return user_style_ref
+        if character_anchor_ref:
+            if _director_shot_character_refs(plan, params):
+                return character_anchor_ref
+            return ""
+        if ref_image_path and os.path.isfile(ref_image_path):
+            return ref_image_path
+        return ""
+
+    def _same_ref(left: str, right: str) -> bool:
+        if not left or not right:
+            return False
+        try:
+            return (
+                os.path.normcase(os.path.realpath(left))
+                == os.path.normcase(os.path.realpath(right))
+            )
+        except (OSError, TypeError, ValueError):
+            return os.path.normcase(str(left)) == os.path.normcase(str(right))
+
     for i, plan in enumerate(clip_plans):
         if _pipelines[pid]["status"] == "cancelled":
             return clip_images, clip_keyframes
 
         # ── Determine image source: original reference or previous scene's output ──
         image_source = plan.get("image_source", "original")
-        source_ref = ref_image_path  # default: user's original reference
+        style_ref = _style_ref_for_shot(plan)
+        shot_extras = (
+            _director_shot_character_refs(plan, params)
+            + _director_shot_location_refs(plan, params)
+        )
+        source_ref = style_ref
+        supplemental_refs = list(shot_extras)
 
         if image_source == "previous" and i > 0 and clip_images[i - 1]:
             prev_img_path = os.path.join(out_dir, clip_images[i - 1])
             if os.path.isfile(prev_img_path):
                 source_ref = prev_img_path
+                # The previous frame is the edit source. The main/style image
+                # still comes along when this shot is allowed to see it.
+                supplemental_refs = (
+                    [style_ref] if style_ref and not _same_ref(style_ref, source_ref)
+                    else []
+                ) + shot_extras
                 print(f"[Pipeline {pid}] Shot {i+1}: using previous scene output as source ({clip_images[i-1]})")
 
         _update_pipeline(pid, progress={
@@ -8095,26 +8523,20 @@ def _run_image_generation(pid: str, params: dict, clip_plans: list[dict], out_di
 
         prompt = plan.get("image_prompt", "")
         ref_exists = os.path.isfile(source_ref) if source_ref else False
-        print(f"[Pipeline {pid}] Shot {i+1} start image: source={image_source}, ref={source_ref} (exists={ref_exists}), prompt='{prompt[:60]}...'")
+        print(
+            f"[Pipeline {pid}] Shot {i+1} start image: source={image_source}, "
+            f"ref={source_ref} (exists={ref_exists}), "
+            f"extras={[os.path.basename(path) for path in supplemental_refs]}, "
+            f"prompt='{prompt[:60]}...'"
+        )
 
         img_t0 = time.time()
         try:
-            if image_source == "previous" and source_ref != ref_image_path:
-                # Dual reference: previous scene output as primary + original reference for character identity
-                # _gen_image puts source_ref first, then extra_refs (which includes character/location refs).
-                # We temporarily prepend the original ref to extra_refs so the model sees both.
-                saved_extras = extra_refs[:]
-                extra_refs.insert(0, ref_image_path)
-                start_img = _gen_image(
-                    prompt, source_ref, include_extra_refs=True,
-                    negative_prompt=_lah_shot_negative_prompt(plan),
-                )
-                extra_refs[:] = saved_extras  # restore
-            else:
-                start_img = _gen_image(
-                    prompt, ref_image_path,
-                    negative_prompt=_lah_shot_negative_prompt(plan),
-                )
+            start_img = _gen_image(
+                prompt, source_ref,
+                supplemental_refs=supplemental_refs,
+                negative_prompt=_lah_shot_negative_prompt(plan),
+            )
             clip_images.append(start_img)
         except _GenerationTimeoutError:
             raise
@@ -8165,6 +8587,7 @@ def _run_image_generation(pid: str, params: dict, clip_plans: list[dict], out_di
                 try:
                     kf_img = _gen_image(
                         kf_prompt, chain_ref,
+                        supplemental_refs=shot_extras,
                         negative_prompt=_lah_shot_negative_prompt(plan),
                     )
                     shot_keyframes.append(kf_img)
