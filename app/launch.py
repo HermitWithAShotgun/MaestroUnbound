@@ -11314,6 +11314,7 @@ def director_approve_shot_review(pid: str):
     user edits the saved prompts, then continues. A live pause uses
     /continue instead.
     """
+    _agent_require_director_pipeline(pid)
     _init_pipeline()
     from services.director_pipeline import (
         PipelineBusyError,
