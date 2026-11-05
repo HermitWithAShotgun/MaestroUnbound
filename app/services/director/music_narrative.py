@@ -1432,6 +1432,29 @@ _LAH_NOMINAL_SHOOT_TAIL_RE = re.compile(
     r"springs|springing)\b",
     re.I,
 )
+# Closed-class words are grammar, not cast. A capitalized "For" was stored
+# as the actor of the next verb. Articles and pronouns that already name a
+# character ("i", "we") stay in the character list and are not here.
+_LAH_CLOSED_CLASS = frozenset({
+    "a", "an", "the", "this", "that", "these", "those", "some", "any",
+    "each", "every", "no", "both", "few", "many", "much", "several", "such",
+    "and", "or", "but", "nor", "yet", "so", "because", "although", "though",
+    "if", "unless", "while", "whereas", "whether",
+    "for", "with", "without", "from", "of", "on", "onto", "into", "in", "at",
+    "by", "to", "off", "over", "under", "through", "across", "around", "about",
+    "after", "before", "between", "among", "against", "along", "amid", "amidst",
+    "beside", "besides", "beyond", "despite", "during", "except", "inside",
+    "outside", "toward", "towards", "upon", "within", "via", "per", "versus",
+    "vs", "like", "unlike", "until", "till", "since", "as", "than", "near",
+    "past", "plus", "aboard", "atop", "beneath", "underneath", "above", "below",
+    "behind", "out", "up", "down",
+    "am", "is", "are", "was", "were", "be", "been", "being",
+    "do", "does", "did", "have", "has", "had",
+    "can", "could", "may", "might", "must", "shall", "should", "will", "would",
+    "it", "its", "he", "him", "his", "she", "her", "hers", "they", "them",
+    "their", "theirs", "us", "our", "you", "your", "yours", "me", "my", "mine",
+    "who", "whom", "whose", "which", "what", "not", "oh", "yes",
+})
 # "before the vocals enter" times the singing. It is not a person walking in.
 _LAH_MUSICAL_ENTRANT_RE = re.compile(
     r"\b(?:the\s+)?(?:vocals?|voices?|singing|song|music|melody|chorus|"
@@ -1492,6 +1515,16 @@ def _lah_narrative_max_events() -> int:
         return 10
 
 
+def _lah_is_closed_class(word: str) -> bool:
+    """Prepositions, conjunctions, articles, and auxiliaries are not people."""
+
+    return (
+        word in _LAH_CLOSED_CLASS
+        or word in _DETERMINERS
+        or word in _ENTITY_STOP_WORDS
+    )
+
+
 def _lah_is_scenery_word(word: str) -> bool:
     if word in _LAH_SCENERY_HEADS:
         return True
@@ -1539,6 +1572,15 @@ def _lah_filter_actor_aliases(aliases: list[str]) -> list[str]:
             continue
         if len(words) == 1 and words[0] in _LAH_FRAMING_ACTOR_WORDS:
             continue
+        if any(_lah_is_closed_class(word) for word in words):
+            nominal = _lah_character_nominal(
+                [word for word in words if not _lah_is_closed_class(word)]
+            )
+            if nominal:
+                kept.extend(nominal)
+            continue
+        if words[-1].endswith("ing") and words[-1] not in _LAH_CHARACTER_HEADS:
+            continue
         if any(word in _LAH_LYRIC_VERBS for word in words):
             nominal = _lah_character_nominal(words)
             if nominal:
@@ -1548,22 +1590,90 @@ def _lah_filter_actor_aliases(aliases: list[str]) -> list[str]:
     return _dedupe(kept)
 
 
+def _lah_hint_names(hints: Any) -> set[str]:
+    names: set[str] = set()
+    if not isinstance(hints, (list, tuple)):
+        return names
+    for hint in hints:
+        if not isinstance(hint, str):
+            continue
+        for word in re.findall(r"[A-Za-z][\w’'-]*", hint):
+            token = word.casefold()
+            if len(token) > 1 and not _lah_is_closed_class(token):
+                names.add(token)
+    return names
+
+
+def _lah_is_person_alias(alias: str, hints: Any = ()) -> bool:
+    """Open-class person/creature, a proper-name-sized hint, not grammar."""
+
+    words = [
+        word for word in _normal_text(alias).split()
+        if word and not _lah_is_closed_class(word)
+    ]
+    if not words:
+        return False
+    head = words[-1]
+    if head in _LAH_DIRECTIVE_VERBS or head in _LAH_LYRIC_VERBS or head in _LAH_FRAMING_ACTOR_WORDS:
+        return False
+    if head.endswith("ing") and head not in _LAH_CHARACTER_HEADS:
+        return False
+    if head in _LAH_CHARACTER_HEADS or head in _lah_hint_names(hints):
+        return True
+    return False
+
+
+def _lah_is_keepable_subject(alias: str, hints: Any = ()) -> bool:
+    """A required actor is a person, a creature, a named hint, or a plain noun.
+
+    ``for``, ``with``, and ``and`` are not nouns. ``ship`` still is: the
+    parser did not glue a function word on as the subject.
+    """
+
+    if _lah_is_person_alias(alias, hints):
+        return True
+    words = _normal_text(alias).split()
+    if not words or any(_lah_is_closed_class(word) for word in words):
+        return False
+    head = words[-1]
+    if head in _LAH_DIRECTIVE_VERBS or head in _LAH_LYRIC_VERBS or head in _LAH_FRAMING_ACTOR_WORDS:
+        return False
+    if head.endswith("ing") and head not in _LAH_CHARACTER_HEADS:
+        return False
+    if _lah_is_scenery_word(words[0]) or _lah_is_scenery_word(head):
+        return False
+    if words[0] in _LAH_NON_ACTOR_HEADS or head in _LAH_NON_ACTOR_HEADS:
+        return False
+    return True
+
+
 def _lah_choose_actor(
     sentence: str,
     action_start: int,
     aliases: list[str],
+    hints: Any = (),
 ) -> list[str]:
-    """Prefer a real character when the first noun is LLM or lyric garbage."""
+    """Keep a real subject. Never promote a function word to cast.
 
-    direct = _lah_filter_actor_aliases(aliases)
-    if direct:
+    If the parser's first alias is grammar (``For``, ``with``, ``waiting``),
+    only a person, creature, or participant hint before the verb may own it.
+    A leftover noun such as ``steel`` does not replace ``for``.
+    """
+
+    raw = aliases[0] if aliases else ""
+    raw_keepable = bool(raw) and _lah_is_keepable_subject(raw, hints)
+    direct = [
+        alias for alias in _lah_filter_actor_aliases(aliases)
+        if _lah_is_keepable_subject(alias, hints)
+    ]
+    if raw_keepable and direct:
         return direct
     for _start, _end, cand in _entity_candidates(sentence[:action_start]):
-        usable = _lah_filter_actor_aliases(cand)
-        if not usable:
-            continue
-        head = _normal_text(usable[0]).split()
-        if head and head[-1] in _LAH_CHARACTER_HEADS:
+        usable = [
+            alias for alias in _lah_filter_actor_aliases(cand)
+            if _lah_is_person_alias(alias, hints)
+        ]
+        if usable:
             return usable
     return []
 
@@ -1916,13 +2026,21 @@ def build_music_narrative_contract(
                 )
             # _lah_ local fix: "begin" / "keep" / "use" are not actors.
             if not _lah_strict_narrative():
+                raw_aliases = actor_aliases
                 actor_aliases = _lah_choose_actor(
                     visible_sentence, action_start, actor_aliases,
+                    participant_hints,
                 )
-                # Style lines such as "Combine imagery with mythology" are not
-                # milestones unless a real cast member owns the verb.
+                # The only subject was grammar ("for", "combine") or the
+                # sentence is a style instruction. Drop it. A verb that never
+                # had a subject ("Walking through the circle") can still be a
+                # capped milestone, and it will not hard-stop planning.
+                grammar_subject = bool(raw_aliases) and not _lah_is_keepable_subject(
+                    raw_aliases[0], participant_hints,
+                )
                 if not actor_aliases and (
-                    _lah_sentence_is_direction(visible_sentence)
+                    grammar_subject
+                    or _lah_sentence_is_direction(visible_sentence)
                     or _lah_sentence_is_heading(visible_sentence)
                 ):
                     continue

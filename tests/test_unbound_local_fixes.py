@@ -756,6 +756,42 @@ class EnhancerBriefTests(unittest.TestCase):
             for event in strict
         ))
 
+    def test_function_words_are_not_cast(self):
+        """Prepositions and conjunctions must not be required actors.
+
+        ``For the closing image the woman walks`` was M5 with actor ``for``.
+        """
+
+        cases = {
+            "For the closing image the woman walks through the ash.": ("woman", "walks"),
+            "Despite the roar, the soldier shoots a gun at the target.": ("soldier", "shoots"),
+            "Until the woman closes the steel gate.": ("woman", "closes"),
+        }
+        with _Env(MAESTRO_STRICT_NARRATIVE=None, MAESTRO_NARRATIVE_MAX_EVENTS=None):
+            for source, (actor, verb) in cases.items():
+                events = build_music_narrative_contract(source)["events"]
+                self.assertTrue(events, source)
+                blob = " ".join(
+                    " ".join(event.get("actor_aliases") or []) for event in events
+                )
+                for scrap in ("for", "with", "and", "the", "a"):
+                    self.assertNotIn(scrap, blob.split(), source)
+                self.assertIn(actor, events[0]["actor_aliases"])
+                self.assertIn(verb, events[0]["text"])
+
+            self.assertEqual(
+                build_music_narrative_contract("For a long beat, steel burns.")["events"],
+                [],
+            )
+
+        with _Env(MAESTRO_STRICT_NARRATIVE="1"):
+            strict = build_music_narrative_contract(
+                "For a long beat, steel burns."
+            )["events"]
+        self.assertTrue(any(
+            "for" in (event.get("actor_aliases") or []) for event in strict
+        ))
+
     def test_event_cap_drops_weaker_extras_but_not_real_acted_milestones(self):
         walks = " ".join(
             f"Walking through the ancient stone circle number {index} at dawn."
