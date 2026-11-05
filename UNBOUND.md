@@ -4,7 +4,22 @@ Private fork of [Blizaine/Maestro](https://github.com/Blizaine/Maestro) for Herm
 
 `main` began as a full-history mirror of upstream `main`, so a later `git merge upstream/main` stays an ordinary merge. Merged pull requests on this repo add the Unbound fixes on top of that history. New local work still lands through a pull request. `upstream-dev` is a snapshot of upstream's `dev` branch and is not where local fixes land.
 
-The owner's Windows install was already on upstream commit `05f5677ff30e8fd4d1ad890be8752ee9ef4f6583` ("Organize repository layout and protect private maintainer notes"), which is current upstream `main`. Its parent is `78a376fa30baeed361c9a4df34182deee0367cd4` ("Refresh README overview, screenshot and update history"). The layout commit does not change the three Python files patched below, so there was no drift to reconcile between the install and current `main`.
+## Upstream sync — v4.0.0
+
+The fork's common ancestor with upstream is `05f5677ff30e8fd4d1ad890be8752ee9ef4f6583` ("Organize repository layout and protect private maintainer notes"). The owner's Windows install was already on that commit when the local patches were written. It was upstream `main` at the time (Maestro 3.2.5). Its parent is `78a376fa30baeed361c9a4df34182deee0367cd4` ("Refresh README overview, screenshot and update history"). The layout commit does not change the Python files the first patches touched.
+
+This fork is synced to Maestro **v4.0.0**, upstream `main` tip `005186c309f25e2477c57c9cc8a30b3c2fda5183` ("Release Maestro v4.0.0 on Main and Dev"). That is an ordinary merge of `upstream/main`, about 156 commits after `05f5677`. `VERSION` is `4.0.0`. `LICENSE` and `app/LICENSE.txt` were left as upstream has them.
+
+No Unbound patch was dropped. Upstream's v4.0.0 changes sit beside the local blocks:
+
+- `source_contract.py` now keeps a few standalone presentation labels, and a line that only says to use the character in the uploaded reference, out of the source-action ledger. That does not replace the H3 music-narrative filters in `music_narrative.py`. Those still drop repeated walks, camera headings, instruction lines, and actorless junk. `MAESTRO_STRICT_NARRATIVE=1` still turns the local filters off.
+- Whole-song outlines can now carry 48 source actions in total, with at most 16 ids on one row (`music_arc.py`, previously 16 total). That cap is separate from `MAESTRO_NARRATIVE_MAX_EVENTS` (default 10), which limits the music-narrative milestone list.
+- The physical-state ledger still runs for non-H3 models. The local skip (`MAESTRO_PHYSICAL_LEDGER`) remains. Upstream still passes a literal `-1` seed; `_director_stable_seed` remains.
+- Upstream's reviewed scene images are the prepared per-shot uploads used when image generation is off. That is not the Review shot prompts pause.
+- An empty whole-song outline now adds a diagnostic when reasoning consumes the token budget. Clip fillers, lyric sync, the remote nonce, and the remote token guard are unchanged.
+- Director pipeline routes check Agent Access ownership. The local shot-review approve route uses that same check. A normal browser session is not a restricted agent, so the checkbox, Approve, and Resume behave as before.
+
+The one local call site that changed for the merge is `POST /api/v1/director/pipeline/{pid}/shot-review/approve` in `app/launch.py`: it now calls `_agent_require_director_pipeline` before approving, matching `/continue` and `/stop`.
 
 ## Local changes
 
@@ -56,6 +71,8 @@ Edits are written into the saved pipeline before rendering starts, so a crash or
 If a run is cancelled or fails before every shot has a video, the error offers **Review prompts for shots that have not rendered**. Shots that already have a video stay locked. Approve saves those prompts and resumes. The same error also offers **Edit the description and try again**, which returns to the description and keeps the uploaded song, reference picture, and settings.
 
 No environment switch. The checkbox is the switch, and it defaults to off.
+
+The approve route is `POST /api/v1/director/pipeline/{pid}/shot-review/approve`. After the v4.0.0 sync it calls `_agent_require_director_pipeline` first, the same ownership check as the other Director pipeline routes. A browser session skips that check. A restricted Agent Access client can approve only a pipeline it owns.
 
 ### Edit setup and re-plan (`ui/src`)
 
