@@ -1322,6 +1322,12 @@ _LAH_FRAMING_ACTOR_WORDS = frozenset({
     "close", "closed", "closing", "open", "opened", "opening",
     "tight", "macro", "detail", "details",
 })
+# "before the vocals enter" times the singing. It is not a person walking in.
+_LAH_MUSICAL_ENTRANT_RE = re.compile(
+    r"\b(?:the\s+)?(?:vocals?|voices?|singing|song|music|melody|chorus|"
+    r"verse|hook|instruments?|beats?|riffs?)\s+$",
+    re.I,
+)
 
 
 def _lah_strict_narrative() -> bool:
@@ -1434,6 +1440,14 @@ def _lah_framing_label_match(
     return bool(_LAH_FRAMING_NOUN_RE.match(sentence[end:]))
 
 
+def _lah_musical_entrance_match(sentence: str, start: int, verb: str) -> bool:
+    """True when music itself 'enters', rather than a person entering a place."""
+
+    if _normal_text(verb) not in {"enter", "enters", "entered", "entering"}:
+        return False
+    return bool(_LAH_MUSICAL_ENTRANT_RE.search(sentence[:start]))
+
+
 def _lah_camera_shot_match(sentence: str, start: int, end: int, verb: str) -> bool:
     """True when ``shot`` is a camera or section label, not an attack."""
 
@@ -1458,6 +1472,8 @@ def _lah_skip_extracted_match(
     """Skip camera headings and imperatives that have no story actor."""
 
     if _lah_framing_label_match(sentence, action_start, action_end, verb):
+        return True
+    if _lah_musical_entrance_match(sentence, action_start, verb):
         return True
     if _lah_camera_shot_match(sentence, action_start, action_end, verb):
         return True

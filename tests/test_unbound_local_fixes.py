@@ -500,24 +500,28 @@ class EnhancerBriefTests(unittest.TestCase):
         self.assertEqual(strict[strict_texts.index("opening quiet and spacious")]["actor_aliases"], ["keep"])
 
     def test_scenic_close_details_are_not_a_required_close_action(self):
-        """A still-life shot label must not become a performed 'close' milestone.
+        """Martin's still-life beat must not become a performed milestone.
 
-        The reported failure was clip 2 of a lyric video: the brief line
-        ``Close details: cracked glass, ...`` was stored as source event M2,
-        and planning hard-failed because the clip did not perform the verb
-        family ``close``. A sung, atmospheric beat has no such action.
+        Pre-v4 this sentence planned a shot. After v4 it was source event M2:
+        ``close details:`` was the verb family ``close``, and the cracked
+        glass, phones, barricades, and raven were treated as the action a
+        clip had to perform. ``before the vocals enter`` was a second false
+        milestone whose actor was the imperative ``Establish``.
         """
 
         scenic = (
-            "Close details: cracked glass, abandoned phones, rusted barricades, "
-            "and a black raven watching from a rusty steel beam."
+            "Reveal the scale of the devastation gradually, then cut on the "
+            "first strong musical accents to close details: cracked glass, "
+            "abandoned phones, rusted barricades, and a black raven watching "
+            "from a rusty steel beam. Establish a restrained, ominous pace "
+            "before the vocals enter."
         )
         source = (
             "The woman walks through the ruined street singing.\n"
             + scenic + "\n"
-            "She raises a hand toward the smoke.\n"
             "The woman closes the steel gate.\n"
             "The sailor opens a door.\n"
+            "The dancers enter a dance battle.\n"
             "Close shot of cracked glass and a raven.\n"
             "Tight shot of a black raven.\n"
             "Detail shot of abandoned phones.\n"
@@ -534,11 +538,17 @@ class EnhancerBriefTests(unittest.TestCase):
         self.assertNotIn("open details", blob)
         self.assertNotIn("black raven", blob)
         self.assertNotIn("abandoned phones", blob)
+        self.assertNotIn("vocals enter", blob)
         self.assertFalse(any(event["kind"] == "attack" for event in events))
+        self.assertFalse(any(
+            "establish" in " ".join(event.get("actor_aliases") or [])
+            for event in events
+        ))
         self.assertIn("walks through the ruined street singing", texts)
         self.assertIn("walks past close details of cracked glass", texts)
         self.assertIn("closes the steel gate", texts)
         self.assertIn("opens a door", texts)
+        self.assertIn("enter a dance battle", texts)
         self.assertEqual(
             events[texts.index("closes the steel gate")]["actor_aliases"],
             ["woman"],
@@ -551,8 +561,8 @@ class EnhancerBriefTests(unittest.TestCase):
         singing = {
             "source_event_ids": [],
             "video_prompt": (
-                "The woman sings in the rain. Cracked glass, abandoned phones, "
-                "and a black raven sit on a rusty steel beam."
+                "The woman sings over cracked glass, abandoned phones, rusted "
+                "barricades, and a black raven watching from a rusty steel beam."
             ),
             "ending_beat": "She holds the note.",
         }
