@@ -499,6 +499,103 @@ class EnhancerBriefTests(unittest.TestCase):
         self.assertIn("opening quiet and spacious", strict_texts)
         self.assertEqual(strict[strict_texts.index("opening quiet and spacious")]["actor_aliases"], ["keep"])
 
+    def test_scenic_close_details_are_not_a_required_close_action(self):
+        """Martin's still-life beat must not become a performed milestone.
+
+        Pre-v4 this sentence planned a shot. After v4 it was source event M2:
+        ``close details:`` was the verb family ``close``, and the cracked
+        glass, phones, barricades, and raven were treated as the action a
+        clip had to perform. ``before the vocals enter`` was a second false
+        milestone whose actor was the imperative ``Establish``.
+        """
+
+        scenic = (
+            "Reveal the scale of the devastation gradually, then cut on the "
+            "first strong musical accents to close details: cracked glass, "
+            "abandoned phones, rusted barricades, and a black raven watching "
+            "from a rusty steel beam. Establish a restrained, ominous pace "
+            "before the vocals enter."
+        )
+        source = (
+            "The woman walks through the ruined street singing.\n"
+            + scenic + "\n"
+            "The woman closes the steel gate.\n"
+            "The sailor opens a door.\n"
+            "The dancers enter a dance battle.\n"
+            "Close shot of cracked glass and a raven.\n"
+            "Tight shot of a black raven.\n"
+            "Detail shot of abandoned phones.\n"
+            "Macro shot of cracked glass.\n"
+            "Open details: cracked glass and a raven on a beam.\n"
+            "The woman walks past close details of cracked glass."
+        )
+        with _Env(MAESTRO_STRICT_NARRATIVE=None, MAESTRO_NARRATIVE_MAX_EVENTS=None):
+            events = build_music_narrative_contract(source)["events"]
+        texts = [event["text"] for event in events]
+        blob = " ".join(texts).casefold()
+        self.assertFalse(any("close details:" in text.casefold() for text in texts))
+        self.assertFalse(any(text.casefold().startswith("close ") for text in texts))
+        self.assertNotIn("open details", blob)
+        self.assertNotIn("black raven", blob)
+        self.assertNotIn("abandoned phones", blob)
+        self.assertNotIn("vocals enter", blob)
+        self.assertFalse(any(event["kind"] == "attack" for event in events))
+        self.assertFalse(any(
+            "establish" in " ".join(event.get("actor_aliases") or [])
+            for event in events
+        ))
+        self.assertIn("walks through the ruined street singing", texts)
+        self.assertIn("walks past close details of cracked glass", texts)
+        self.assertIn("closes the steel gate", texts)
+        self.assertIn("opens a door", texts)
+        self.assertIn("enter a dance battle", texts)
+        self.assertEqual(
+            events[texts.index("closes the steel gate")]["actor_aliases"],
+            ["woman"],
+        )
+        self.assertEqual(
+            events[texts.index("opens a door")]["actor_aliases"],
+            ["sailor"],
+        )
+
+        singing = {
+            "source_event_ids": [],
+            "video_prompt": (
+                "The woman sings over cracked glass, abandoned phones, rusted "
+                "barricades, and a black raven watching from a rusty steel beam."
+            ),
+            "ending_beat": "She holds the note.",
+        }
+        allocation = [
+            {"event_id": event["event_id"], "clip_index": index + 1}
+            for index, event in enumerate(events)
+        ]
+        issue = music_narrative_row_issue(
+            singing,
+            contract={"events": events},
+            allocation=allocation,
+            index=0,
+        )
+        self.assertIsNone(issue)
+        self.assertNotIn("source verb family", issue or "")
+
+        with _Env(MAESTRO_STRICT_NARRATIVE="1"):
+            strict = build_music_narrative_contract(scenic)["events"]
+        self.assertTrue(any(
+            "close details" in event["text"].casefold() for event in strict
+        ))
+        strict_issue = music_narrative_row_issue(
+            {
+                "source_event_ids": ["M1"],
+                "video_prompt": "The woman sings beside cracked glass and a raven.",
+            },
+            contract={"events": strict},
+            allocation=[{"event_id": "M1", "clip_index": 1}],
+            index=1,
+        )
+        self.assertIn("source verb family", strict_issue or "")
+        self.assertIn("close details", (strict_issue or "").casefold())
+
     def test_event_cap_drops_weaker_extras_but_not_real_acted_milestones(self):
         walks = " ".join(
             f"Walking through the ancient stone circle number {index} at dawn."
