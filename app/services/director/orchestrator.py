@@ -237,6 +237,29 @@ class DirectorOrchestrator:
             if shot.keyframe_prompts:
                 result["keyframe_prompts"] = shot.keyframe_prompts
 
+            # Flux start images need the planner's cast and place. The review
+            # UI keeps these fields; image generation uses them to decide
+            # which character and location photos condition this shot.
+            result["_director_subjects_on_screen"] = [
+                subject.to_dict()
+                if callable(getattr(subject, "to_dict", None))
+                else dict(subject)
+                if isinstance(subject, dict)
+                else {"visual_description": str(subject)}
+                for subject in (shot.subjects_on_screen or [])
+            ]
+            environment = str(shot.environment or "").strip()
+            if environment:
+                result["_director_environment"] = environment
+            metadata = shot.metadata if isinstance(shot.metadata, dict) else {}
+            location_id = str(
+                metadata.get("long_form_location_id")
+                or metadata.get("location_id")
+                or ""
+            ).strip()
+            if location_id:
+                result["_director_location_id"] = location_id
+
             results.append(result)
 
         return results
@@ -386,6 +409,13 @@ class DirectorOrchestrator:
                 clip["window_prompts"] = r["video_prompt"].split("\n") if r.get("video_prompt") else []
             if r.get("keyframe_prompts"):
                 clip["keyframe_prompts"] = r["keyframe_prompts"]
+            for key in (
+                "_director_subjects_on_screen",
+                "_director_environment",
+                "_director_location_id",
+            ):
+                if key in r and r.get(key) not in (None, ""):
+                    clip[key] = r[key]
             result.append(clip)
         return result
 

@@ -3478,6 +3478,24 @@ function _directorUsesGeneratedShotImages(state: AppState): boolean {
   )
 }
 
+function _directorReviewedClipPlan(plan: ClipPlan): ClipPlan {
+  const reviewed: ClipPlan = {
+    video_prompt: plan.video_prompt || '',
+    image_prompt: plan.image_prompt || '',
+  }
+  for (const key of [
+    '_director_subjects_on_screen',
+    '_director_environment',
+    '_director_location_id',
+  ] as const) {
+    const value = plan[key]
+    if (value == null || value === '') continue
+    if (Array.isArray(value) && value.length === 0) continue
+    reviewed[key] = value
+  }
+  return reviewed
+}
+
 function _isOmniVideoModel(model: ModelDef | undefined): boolean {
   return Boolean(
     model?.omni_reference
@@ -13276,10 +13294,7 @@ export const useStore = create<AppState>((set, get) => ({
           characters: shortFilmCharacters.length > 0 ? shortFilmCharacters : undefined,
           prompt_type: promptType,
         })
-        plans = result.clip_plans.map(p => ({
-          video_prompt: p.video_prompt || '',
-          image_prompt: p.image_prompt || '',
-        }))
+        plans = result.clip_plans.map(p => _directorReviewedClipPlan(p))
       } else {
         const result = await api.planShortFilmPrompts({
           clips: directorPlannedClips,
@@ -13291,10 +13306,7 @@ export const useStore = create<AppState>((set, get) => ({
           characters: shortFilmCharacters.length > 0 ? shortFilmCharacters : undefined,
           prompt_type: promptType,
         })
-        plans = result.clip_plans.map(p => ({
-          video_prompt: p.video_prompt || '',
-          image_prompt: p.image_prompt || '',
-        }))
+        plans = result.clip_plans.map(p => _directorReviewedClipPlan(p))
       }
       set({
         directorClipPlans: plans,
@@ -13402,10 +13414,7 @@ export const useStore = create<AppState>((set, get) => ({
           frames_minimum: get().modelOptions?.frames_minimum ?? 5,
           prompt_type: promptType,
         })
-        plans = result.clip_plans.map(p => ({
-          video_prompt: p.video_prompt || '',
-          image_prompt: p.image_prompt || '',
-        }))
+        plans = result.clip_plans.map(p => _directorReviewedClipPlan(p))
         // Extract clips from production plan shots
         const pp = result.production_plan
         if (pp?.shots) {
@@ -13440,10 +13449,7 @@ export const useStore = create<AppState>((set, get) => ({
           frames_minimum: get().modelOptions?.frames_minimum ?? 5,
         })
         storyClips = result.clips
-        plans = result.clip_plans.map(p => ({
-          video_prompt: p.video_prompt || '',
-          image_prompt: p.image_prompt || '',
-        }))
+        plans = result.clip_plans.map(p => _directorReviewedClipPlan(p))
       }
 
       set({ llmStreamDone: true })
