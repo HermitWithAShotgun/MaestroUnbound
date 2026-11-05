@@ -1270,12 +1270,14 @@ _LAH_BARE_MOTION_WORDS = frozenset({
     "quickly", "slowly", "softly", "steadily", "still",
 })
 _LAH_SCENERY_HEADS = frozenset({
-    "aurora", "barren", "beach", "blizzard", "canyon", "cliff", "cloud",
-    "clouds", "desert", "field", "fjord", "fog", "forest", "frost",
-    "glacier", "ground", "heath", "hill", "horizon", "ice", "landscape",
-    "marsh", "meadow", "mist", "moor", "mountain", "ocean", "peak", "peaks",
-    "plain", "prairie", "rain", "ridge", "sea", "shore", "shoreline", "sky",
-    "snow", "stone", "storm", "swamp", "terrain", "tundra", "valley",
+    "ash", "aurora", "barren", "beach", "blizzard", "canyon", "cliff", "cloud",
+    "clouds", "concrete", "crack", "cracks", "desert", "dirt", "dust", "earth",
+    "field", "fjord", "fog", "forest", "frost", "glacier", "gravel", "grit",
+    "ground", "heath", "hill", "horizon", "ice", "landscape", "leaf", "leaves",
+    "marsh", "meadow", "mist", "moor", "moss", "mountain", "mud", "ocean",
+    "peak", "peaks", "plain", "prairie", "rain", "ridge", "rubble", "ruin",
+    "ruins", "sea", "seedling", "seedlings", "shore", "shoreline", "sky",
+    "snow", "soil", "stone", "storm", "swamp", "terrain", "tundra", "valley",
     "water", "wilderness", "wind", "woods", "woodland",
 })
 # Imperatives and camera words from prompt-enhancer headings. They are not people.
@@ -1322,6 +1324,70 @@ _LAH_FRAMING_ACTOR_WORDS = frozenset({
     "close", "closed", "closing", "open", "opened", "opening",
     "tight", "macro", "detail", "details",
 })
+# Verbs that get glued onto a noun when they are not milestone actions.
+# "earth move shoots" and "the camera shifts" are not people.
+_LAH_LYRIC_VERBS = frozenset({
+    "break", "breaks", "breaking", "broke", "broken",
+    "come", "comes", "came", "coming",
+    "cry", "cries", "cried", "crying",
+    "die", "dies", "died", "dying",
+    "dream", "dreams", "dreamed", "dreaming",
+    "emerge", "emerges", "emerged", "emerging",
+    "fade", "fades", "faded", "fading",
+    "feel", "feels", "felt", "feeling",
+    "go", "goes", "went", "going", "gone",
+    "grow", "grows", "grew", "growing",
+    "hear", "hears", "heard", "hearing",
+    "know", "knows", "knew", "knowing",
+    "live", "lives", "lived", "living",
+    "love", "loves", "loved", "loving",
+    "move", "moves", "moved", "moving",
+    "need", "needs", "needed", "needing",
+    "rise", "rises", "rose", "rising",
+    "see", "sees", "saw", "seen", "seeing",
+    "shake", "shakes", "shook", "shaking",
+    "shift", "shifts", "shifted", "shifting",
+    "sit", "sits", "sat", "sitting",
+    "sprout", "sprouts", "sprouted", "sprouting",
+    "stand", "stands", "stood", "standing",
+    "turn", "turns", "turned", "turning",
+    "want", "wants", "wanted", "wanting",
+    "watch", "watches", "watched", "watching",
+})
+# People, creatures, and roles that can own a milestone. Named cast is
+# recognized separately from capitalization. Boats and other plain subjects
+# stay actors when the parser did not glue a verb onto them.
+_LAH_CHARACTER_HEADS = frozenset({
+    "i", "we",
+    "actor", "actress", "adult", "angel", "animal", "artist",
+    "beast", "bird", "boy", "boys",
+    "captain", "cat", "child", "children", "creature", "crowd",
+    "dancer", "dancers", "demon", "doctor", "dog", "dragon", "dragons",
+    "driver", "fox",
+    "ghost", "girl", "girls", "guard",
+    "hero", "heroine", "horse", "human", "humans",
+    "kid", "kids", "king", "kitten", "kittens", "knight",
+    "lady", "lion", "lord",
+    "man", "men", "musician", "musicians",
+    "passenger", "people", "performer", "performers", "person", "pilot",
+    "prince", "princess",
+    "queen",
+    "rider", "raven",
+    "sailor", "sailors", "singer", "singers", "soldier", "soldiers",
+    "stranger", "strangers",
+    "vocalist", "vocalists",
+    "warrior", "warriors", "witch", "wizard", "wolf", "woman", "women",
+})
+_LAH_SCENIC_PARTICIPLES = frozenset({
+    "bursting", "creeping", "emerging", "growing", "poking", "pushing",
+    "sprouting", "spreading", "unfurling",
+})
+_LAH_NOMINAL_SHOOT_TAIL_RE = re.compile(
+    r"\s+(?:emerge|emerges|emerging|grow|grows|growing|sprout|sprouts|"
+    r"sprouting|appear|appears|appearing|push|pushes|pushing|spring|"
+    r"springs|springing)\b",
+    re.I,
+)
 # "before the vocals enter" times the singing. It is not a person walking in.
 _LAH_MUSICAL_ENTRANT_RE = re.compile(
     r"\b(?:the\s+)?(?:vocals?|voices?|singing|song|music|melody|chorus|"
@@ -1382,8 +1448,41 @@ def _lah_narrative_max_events() -> int:
         return 10
 
 
+def _lah_is_scenery_word(word: str) -> bool:
+    if word in _LAH_SCENERY_HEADS:
+        return True
+    if len(word) > 3 and word.endswith("s") and word[:-1] in _LAH_SCENERY_HEADS:
+        return True
+    return False
+
+
+def _lah_character_nominal(words: list[str]) -> list[str]:
+    """Keep a person glued to a stray verb, and drop the verb itself.
+
+    ``kitten sees`` is still the kitten. ``earth move`` and ``shifts`` are not
+    anyone.
+    """
+
+    kept = list(words)
+    while kept and kept[-1] in _LAH_LYRIC_VERBS:
+        kept.pop()
+    while kept and kept[0] in _LAH_LYRIC_VERBS:
+        kept.pop(0)
+    if not kept or kept[-1] not in _LAH_CHARACTER_HEADS:
+        return []
+    if any(_lah_is_scenery_word(word) for word in (kept[0], kept[-1])):
+        return []
+    return _aliases_from_words(kept)
+
+
 def _lah_filter_actor_aliases(aliases: list[str]) -> list[str]:
-    """Drop scenery, camera words, and imperative verbs mistaken for people."""
+    """Drop scenery, camera words, verb remnants, and other non-people.
+
+    A plain subject such as ``boat`` or ``ship`` is kept. A noun phrase that
+    only exists because a lyric or camera verb was glued on (``earth move``,
+    ``camera shifts``) is not a required actor. LLM shot text such as
+    ``earth move shoots emerge`` must not become one either.
+    """
 
     kept: list[str] = []
     for alias in aliases:
@@ -1392,11 +1491,48 @@ def _lah_filter_actor_aliases(aliases: list[str]) -> list[str]:
             continue
         if words[0] in _LAH_NON_ACTOR_HEADS or words[-1] in _LAH_NON_ACTOR_HEADS:
             continue
-        # "Close shot" was parsed as an attack whose actor is the size word.
+        if _lah_is_scenery_word(words[0]) or _lah_is_scenery_word(words[-1]):
+            continue
         if len(words) == 1 and words[0] in _LAH_FRAMING_ACTOR_WORDS:
             continue
+        if any(word in _LAH_LYRIC_VERBS for word in words):
+            nominal = _lah_character_nominal(words)
+            if nominal:
+                kept.extend(nominal)
+            continue
         kept.append(alias)
-    return kept
+    return _dedupe(kept)
+
+
+def _lah_choose_actor(
+    sentence: str,
+    action_start: int,
+    aliases: list[str],
+) -> list[str]:
+    """Prefer a real character when the first noun is LLM or lyric garbage."""
+
+    direct = _lah_filter_actor_aliases(aliases)
+    if direct:
+        return direct
+    for _start, _end, cand in _entity_candidates(sentence[:action_start]):
+        usable = _lah_filter_actor_aliases(cand)
+        if not usable:
+            continue
+        head = _normal_text(usable[0]).split()
+        if head and head[-1] in _LAH_CHARACTER_HEADS:
+            return usable
+    return []
+
+
+def _lah_actorless_scenic_motion(event: dict[str, Any]) -> bool:
+    """Plant and debris motion with nobody attached is not a milestone."""
+
+    if _aliases(event, "actor_aliases"):
+        return False
+    if str(event.get("kind") or "").casefold() != "action":
+        return False
+    words = _lah_meaningful_words(event.get("text"))
+    return bool(words) and words[0] in _LAH_SCENIC_PARTICIPLES
 
 
 def _lah_sentence_is_heading(sentence: str) -> bool:
@@ -1440,6 +1576,14 @@ def _lah_framing_label_match(
     return bool(_LAH_FRAMING_NOUN_RE.match(sentence[end:]))
 
 
+def _lah_nominal_plant_shoot(sentence: str, end: int, verb: str) -> bool:
+    """``shoots emerge`` is new growth, not someone firing a weapon."""
+
+    if _normal_text(verb) not in {"shoot", "shoots", "shot", "shooting"}:
+        return False
+    return bool(_LAH_NOMINAL_SHOOT_TAIL_RE.match(sentence[end:]))
+
+
 def _lah_musical_entrance_match(sentence: str, start: int, verb: str) -> bool:
     """True when music itself 'enters', rather than a person entering a place."""
 
@@ -1472,6 +1616,8 @@ def _lah_skip_extracted_match(
     """Skip camera headings and imperatives that have no story actor."""
 
     if _lah_framing_label_match(sentence, action_start, action_end, verb):
+        return True
+    if _lah_nominal_plant_shoot(sentence, action_end, verb):
         return True
     if _lah_musical_entrance_match(sentence, action_start, verb):
         return True
@@ -1599,7 +1745,7 @@ def _lah_prune_subsumed_milestones(events: list[dict[str, Any]]) -> list[dict[st
                 cleaned["actor_aliases"] = filtered
             else:
                 cleaned.pop("actor_aliases", None)
-        if _lah_actorless_junk(cleaned) or (
+        if _lah_actorless_junk(cleaned) or _lah_actorless_scenic_motion(cleaned) or (
             kind == "action" and _lah_weak_milestone(cleaned)
         ):
             continue
@@ -1712,7 +1858,9 @@ def build_music_narrative_contract(
                 )
             # _lah_ local fix: "begin" / "keep" / "use" are not actors.
             if not _lah_strict_narrative():
-                actor_aliases = _lah_filter_actor_aliases(actor_aliases)
+                actor_aliases = _lah_choose_actor(
+                    visible_sentence, action_start, actor_aliases,
+                )
             prior_actor = actor_aliases or prior_actor
             tail = sentence[action_end:]
             following = [

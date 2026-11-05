@@ -596,6 +596,73 @@ class EnhancerBriefTests(unittest.TestCase):
         self.assertIn("source verb family", strict_issue or "")
         self.assertIn("close details", (strict_issue or "").casefold())
 
+    def test_llm_earth_move_shoots_is_not_a_required_actor(self):
+        """Plant-shoot Engrish from a generated shot must not become M9's actor.
+
+        The director wrote this into a clip prompt, not the user's brief:
+        ``earth move shoots emerge in the cracks``. ``shoots`` is growth,
+        and ``earth move`` is not a person who has to appear before a later
+        milestone.
+        """
+
+        shot = (
+            "[Shot 2] At 00:05.200, the camera shifts to a tight macro shot "
+            "of cracked concrete ruins where earth move shoots emerge in the "
+            "cracks, small vibrant green leaves pushing upward through the grit."
+        )
+        determined = (
+            "where the earth move shoots emerge in the cracks, small vibrant "
+            "green leaves pushing upward through the grit."
+        )
+        with _Env(MAESTRO_STRICT_NARRATIVE=None, MAESTRO_NARRATIVE_MAX_EVENTS=None):
+            for text in (shot, determined):
+                events = build_music_narrative_contract(text)["events"]
+                blob = " ".join(
+                    f"{event.get('text', '')} {' '.join(event.get('actor_aliases') or [])}"
+                    for event in events
+                ).casefold()
+                self.assertNotIn("earth move", blob)
+                self.assertNotIn("shoots emerge", blob)
+                self.assertFalse(any(event["kind"] == "attack" for event in events))
+
+            mixed = build_music_narrative_contract(
+                "The woman walks through the ruins.\n" + determined
+            )["events"]
+        self.assertEqual([event["text"] for event in mixed], [
+            "walks through the ruins",
+        ])
+        self.assertEqual(mixed[0]["actor_aliases"], ["woman"])
+
+        person_after = build_music_narrative_contract(
+            "Can you feel the earth move under your feet before the woman runs."
+        )["events"]
+        self.assertEqual(person_after[0]["actor_aliases"], ["woman"])
+        self.assertEqual(person_after[0]["text"], "runs")
+        self.assertIsNone(music_narrative_row_issue(
+            {
+                "source_event_ids": ["M1"],
+                "video_prompt": "The woman runs across the cracked concrete.",
+            },
+            contract={"events": person_after},
+            allocation=[{"event_id": "M1", "clip_index": 19}],
+            index=19,
+        ))
+
+        real_shot = build_music_narrative_contract(
+            "The soldier shoots a gun at the target."
+        )["events"]
+        self.assertEqual(real_shot[0]["kind"], "attack")
+        self.assertEqual(real_shot[0]["actor_aliases"], ["soldier"])
+        boat = build_music_narrative_contract("The ship sails across the bay.")["events"]
+        self.assertEqual(boat[0]["actor_aliases"], ["ship"])
+
+        with _Env(MAESTRO_STRICT_NARRATIVE="1"):
+            strict = build_music_narrative_contract(determined)["events"]
+        self.assertTrue(any(
+            "earth move" in " ".join(event.get("actor_aliases") or [])
+            for event in strict
+        ))
+
     def test_event_cap_drops_weaker_extras_but_not_real_acted_milestones(self):
         walks = " ".join(
             f"Walking through the ancient stone circle number {index} at dawn."
