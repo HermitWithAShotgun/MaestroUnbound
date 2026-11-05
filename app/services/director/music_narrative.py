@@ -1297,11 +1297,31 @@ _LAH_DIRECTIVE_PREFIX_RE = re.compile(
 )
 _LAH_CAMERA_SHOT_RE = re.compile(
     r"\bshot\s+(?:sequence|list|size|order|breakdown|heading)\b|"
-    r"\b(?:wide|medium|close[- ]?up|establishing|tracking|pov|insert|hero|"
-    r"beauty|locked|static|fixed)\s+shot\b|"
+    r"\b(?:wide|medium|close(?:[- ]?up)?|tight|detail|macro|establishing|"
+    r"tracking|pov|insert|hero|beauty|locked|static|fixed)\s+shot\b|"
     r"^\s*(?:[#*\-]+\s*)?shot\b",
     re.I,
 )
+# "Close details:" / "Open view:" are shot-size labels. The action inventory
+# also contains close/open as physical verbs ("closes the gate"). A framing
+# noun has to sit directly against the word; "closes the gate" does not match.
+_LAH_FRAMING_NOUN_RE = re.compile(
+    r"\s*(?:"
+    r"-\s*ups?\b|"
+    r"(?:details?|shots?|views?|fram(?:e|es|ing)|inserts?|imagery|images?|"
+    r"angles?|coverage|beauty)\b|"
+    r"ups?\s+(?:on|of|shot|detail|frame|view|image)\b"
+    r")",
+    re.I,
+)
+_LAH_FRAMING_VERBS = frozenset({
+    "close", "closes", "closed", "closing",
+    "open", "opens", "opened", "opening",
+})
+_LAH_FRAMING_ACTOR_WORDS = frozenset({
+    "close", "closed", "closing", "open", "opened", "opening",
+    "tight", "macro", "detail", "details",
+})
 
 
 def _lah_strict_narrative() -> bool:
@@ -1366,6 +1386,9 @@ def _lah_filter_actor_aliases(aliases: list[str]) -> list[str]:
             continue
         if words[0] in _LAH_NON_ACTOR_HEADS or words[-1] in _LAH_NON_ACTOR_HEADS:
             continue
+        # "Close shot" was parsed as an attack whose actor is the size word.
+        if len(words) == 1 and words[0] in _LAH_FRAMING_ACTOR_WORDS:
+            continue
         kept.append(alias)
     return kept
 
@@ -1393,6 +1416,24 @@ def _lah_has_story_actor(text: str) -> bool:
     return False
 
 
+def _lah_framing_label_match(
+    sentence: str,
+    _start: int,
+    end: int,
+    verb: str,
+) -> bool:
+    """True when close/open is a shot-size label, not a performed shut/open.
+
+    ``Close details: cracked glass, abandoned phones, ...`` is set dressing
+    for a lyric or still frame. The word ``close`` is also the verb family
+    for ``closes the gate``, so only a framing noun glued to the word counts.
+    """
+
+    if _normal_text(verb) not in _LAH_FRAMING_VERBS:
+        return False
+    return bool(_LAH_FRAMING_NOUN_RE.match(sentence[end:]))
+
+
 def _lah_camera_shot_match(sentence: str, start: int, end: int, verb: str) -> bool:
     """True when ``shot`` is a camera or section label, not an attack."""
 
@@ -1416,6 +1457,8 @@ def _lah_skip_extracted_match(
 ) -> bool:
     """Skip camera headings and imperatives that have no story actor."""
 
+    if _lah_framing_label_match(sentence, action_start, action_end, verb):
+        return True
     if _lah_camera_shot_match(sentence, action_start, action_end, verb):
         return True
     if _lah_sentence_is_heading(sentence):
@@ -1605,18 +1648,23 @@ def build_music_narrative_contract(
                 visible_sentence, match[0], match[1], match[3],
             )
         ]
+        # _lah_ local fix: camera headings, shot-size labels, and bare
+        # imperatives are not story milestones. Drop them before the span is
+        # measured so a real verb in the same sentence is not cut short at the
+        # label. MAESTRO_STRICT_NARRATIVE=1 keeps the upstream match list.
+        if not _lah_strict_narrative():
+            matches = [
+                match for match in matches
+                if not _lah_skip_extracted_match(
+                    visible_sentence, match[0], match[1], match[3],
+                )
+            ]
         prior_actor: list[str] = []
         combat_covered_until = -1
         for action_number, (action_start, action_end, kind, verb_text) in enumerate(matches):
             if kind == "combat" and action_start < combat_covered_until:
                 continue
             if _is_negated_before(visible_sentence, action_start):
-                continue
-            # _lah_ local fix: camera headings and bare imperatives are not
-            # story milestones. MAESTRO_STRICT_NARRATIVE=1 keeps upstream.
-            if not _lah_strict_narrative() and _lah_skip_extracted_match(
-                visible_sentence, action_start, action_end, verb_text,
-            ):
                 continue
             participants: list[list[str]] = []
             participant_names: list[str] = []
