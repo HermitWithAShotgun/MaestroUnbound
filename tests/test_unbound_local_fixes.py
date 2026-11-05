@@ -663,6 +663,99 @@ class EnhancerBriefTests(unittest.TestCase):
             for event in strict
         ))
 
+    def test_visual_approach_combine_is_not_a_cast_member(self):
+        """Sentence-initial Combine is a style instruction, not actor M1.
+
+        Confirmed brief text under VISUAL APPROACH AND CONTINUITY. The
+        capitalized instruction was the actor of a later verb, so clip 1
+        had to show 'combine'.
+        """
+
+        brief = (
+            "VISUAL APPROACH AND CONTINUITY\n"
+            "Combine grounded industrial-war imagery with cosmic Norse "
+            "mythology: the world burns and steel groans.\n"
+            "The woman closes the steel gate.\n"
+            "The soldier shoots a gun at the target."
+        )
+        with _Env(MAESTRO_STRICT_NARRATIVE=None, MAESTRO_NARRATIVE_MAX_EVENTS=None):
+            events = build_music_narrative_contract(brief)["events"]
+        blob = " ".join(
+            f"{' '.join(event.get('actor_aliases') or [])} {event.get('text', '')}"
+            for event in events
+        ).casefold()
+        self.assertNotIn("combine", blob)
+        self.assertNotIn("burns", blob)
+        texts = [event["text"] for event in events]
+        self.assertIn("closes the steel gate", texts)
+        self.assertEqual(
+            events[texts.index("closes the steel gate")]["actor_aliases"],
+            ["woman"],
+        )
+        self.assertIn("shoots a gun at the target", texts)
+        self.assertEqual(
+            events[texts.index("shoots a gun at the target")]["actor_aliases"],
+            ["soldier"],
+        )
+        self.assertEqual(
+            events[texts.index("shoots a gun at the target")]["kind"],
+            "attack",
+        )
+
+        directed = build_music_narrative_contract(
+            "Show the sailor boarding the boat."
+        )["events"]
+        self.assertEqual(directed[0]["kind"], "boarding")
+        self.assertIn("sailor", directed[0]["actor_aliases"])
+        self.assertNotIn("show", " ".join(directed[0]["actor_aliases"]))
+
+        # No resolved cast: do not hard-stop even if the verb is missing.
+        self.assertIsNone(music_narrative_row_issue(
+            {
+                "source_event_ids": ["M1"],
+                "video_prompt": "The woman sings over the ruins.",
+            },
+            contract={"events": [{
+                "event_id": "M1",
+                "text": "burns",
+                "kind": "attack",
+            }]},
+            allocation=[{"event_id": "M1", "clip_index": 0}],
+            index=0,
+        ))
+        gate = events[texts.index("closes the steel gate")]
+        missing_person = music_narrative_row_issue(
+            {
+                "source_event_ids": [gate["event_id"]],
+                "video_prompt": "The woman sings over the ruins.",
+            },
+            contract={"events": events},
+            allocation=[{"event_id": gate["event_id"], "clip_index": 0}],
+            index=0,
+        )
+        self.assertIn("closes the steel gate", missing_person or "")
+        self.assertNotIn("combine", (missing_person or "").casefold())
+        shown = music_narrative_row_issue(
+            {
+                "source_event_ids": [gate["event_id"]],
+                "video_prompt": "A stranger closes the steel gate.",
+            },
+            contract={"events": events},
+            allocation=[{"event_id": gate["event_id"], "clip_index": 0}],
+            index=0,
+        )
+        self.assertIn("woman", shown or "")
+
+        with _Env(MAESTRO_STRICT_NARRATIVE="1"):
+            strict = build_music_narrative_contract(
+                "Combine grounded industrial-war imagery with cosmic Norse "
+                "mythology: the world burns."
+            )["events"]
+        self.assertTrue(any(
+            "combine" in " ".join(event.get("actor_aliases") or [])
+            for event in strict
+        ))
+
     def test_event_cap_drops_weaker_extras_but_not_real_acted_milestones(self):
         walks = " ".join(
             f"Walking through the ancient stone circle number {index} at dawn."

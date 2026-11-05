@@ -1280,11 +1280,41 @@ _LAH_SCENERY_HEADS = frozenset({
     "snow", "soil", "stone", "storm", "swamp", "terrain", "tundra", "valley",
     "water", "wilderness", "wind", "woods", "woodland",
 })
-# Imperatives and camera words from prompt-enhancer headings. They are not people.
+# Director/style instructions. They are not people and not milestones.
+# Sentence-initial "Combine …" was stored as the cast name "combine".
 _LAH_DIRECTIVE_VERBS = frozenset({
-    "begin", "begins", "cut", "cuts", "follow", "follows", "hold", "holds",
-    "include", "includes", "keep", "keeps", "let", "make", "makes", "show",
-    "shows", "start", "starts", "use", "uses",
+    "avoid", "avoids", "avoided", "avoiding",
+    "begin", "begins", "blend", "blends", "blended", "blending",
+    "capture", "captures", "captured", "capturing",
+    "combine", "combines", "combined", "combining",
+    "contrast", "contrasts", "contrasted", "contrasting",
+    "cut", "cuts",
+    "depict", "depicts", "depicted", "depicting",
+    "describe", "describes", "described", "describing",
+    "develop", "develops", "developed", "developing",
+    "emphasize", "emphasizes", "emphasized", "emphasizing",
+    "establish", "establishes", "established", "establishing",
+    "feature", "features", "featured", "featuring",
+    "focus", "focuses", "focused", "focusing",
+    "follow", "follows",
+    "frame", "frames", "framed", "framing",
+    "highlight", "highlights", "highlighted", "highlighting",
+    "hold", "holds",
+    "illustrate", "illustrates", "illustrated", "illustrating",
+    "include", "includes",
+    "intercut", "intercuts",
+    "juxtapose", "juxtaposes", "juxtaposed", "juxtaposing",
+    "keep", "keeps",
+    "let", "make", "makes",
+    "maintain", "maintains", "maintained", "maintaining",
+    "match", "matches", "matched", "matching",
+    "mix", "mixes", "mixed", "mixing",
+    "portray", "portrays", "portrayed", "portraying",
+    "preserve", "preserves", "preserved", "preserving",
+    "reveal", "reveals", "revealed", "revealing",
+    "show", "shows",
+    "start", "starts",
+    "use", "uses",
 })
 _LAH_ABSTRACT_WORDS = frozenset({
     "angle", "beat", "camera", "chorus", "energy", "fade", "fades", "frame",
@@ -1293,8 +1323,22 @@ _LAH_ABSTRACT_WORDS = frozenset({
 })
 _LAH_NON_ACTOR_HEADS = _LAH_DIRECTIVE_VERBS | _LAH_ABSTRACT_WORDS | _LAH_SCENERY_HEADS
 _LAH_DIRECTIVE_PREFIX_RE = re.compile(
-    r"\s*(?:please\s+)?(?:begin|keep|keeps|follow|follows|use|uses|show|shows|"
-    r"cut|cuts|include|includes|let|make|hold|holds|start|starts)\b",
+    r"\s*(?:[#>*\-]+\s*)*(?:please\s+)?(?:"
+    + "|".join(re.escape(word) for word in sorted(_LAH_DIRECTIVE_VERBS, key=len, reverse=True))
+    + r")\b",
+    re.I,
+)
+_LAH_SECTION_TITLE_RE = re.compile(
+    r"^\s*(?:[#>*\-]+\s*)*"
+    r"(?:visual\s+approach(?:\s+and\s+continuity)?|"
+    r"continuity(?:\s+notes?)?|"
+    r"(?:visual\s+)?style(?:\s+and\s+continuity)?|"
+    r"look(?:\s+and\s+feel)?|"
+    r"shot\s+(?:sequence|list)|"
+    r"camera(?:\s+notes?)?|"
+    r"editing|wardrobe|"
+    r"performance(?:\s+notes?)?)"
+    r"\s*:?\s*$",
     re.I,
 )
 _LAH_CAMERA_SHOT_RE = re.compile(
@@ -1539,12 +1583,26 @@ def _lah_sentence_is_heading(sentence: str) -> bool:
     line = sentence.strip().strip("#*_ \t")
     if not line:
         return False
+    if _LAH_SECTION_TITLE_RE.match(sentence.strip()):
+        return True
     if line.endswith(":"):
         return True
     letters = [char for char in line if char.isalpha()]
     return bool(letters) and len(letters) >= 4 and (
         sum(char.isupper() for char in letters) / len(letters) >= 0.8
     )
+
+
+def _lah_sentence_is_direction(sentence: str) -> bool:
+    """True when the sentence opens as a director instruction, not a scene."""
+
+    return bool(_LAH_DIRECTIVE_PREFIX_RE.match(sentence))
+
+
+def _lah_event_has_cast_actor(event: dict[str, Any]) -> bool:
+    """True when extraction kept a real subject, not an empty or invented one."""
+
+    return bool(_aliases(event, "actor_aliases"))
 
 
 def _lah_has_story_actor(text: str) -> bool:
@@ -1861,6 +1919,13 @@ def build_music_narrative_contract(
                 actor_aliases = _lah_choose_actor(
                     visible_sentence, action_start, actor_aliases,
                 )
+                # Style lines such as "Combine imagery with mythology" are not
+                # milestones unless a real cast member owns the verb.
+                if not actor_aliases and (
+                    _lah_sentence_is_direction(visible_sentence)
+                    or _lah_sentence_is_heading(visible_sentence)
+                ):
+                    continue
             prior_actor = actor_aliases or prior_actor
             tail = sentence[action_end:]
             following = [
@@ -2906,7 +2971,10 @@ def music_narrative_row_issue(
         if isinstance(ending_beat, str) and ending_beat.strip():
             future_prompt = f"{prompt}\n{ending_beat}"
         for event in events:
-            if not _lah_strict_narrative() and _lah_skip_future_narrative_event(event):
+            if not _lah_strict_narrative() and (
+                _lah_skip_future_narrative_event(event)
+                or not _lah_event_has_cast_actor(event)
+            ):
                 continue
             event_id = str(event.get("event_id") or "")
             assigned_index = assignments.get(event_id)
@@ -2956,6 +3024,11 @@ def music_narrative_row_issue(
     for event_id in expected:
         event = event_by_id.get(event_id)
         if event is None:
+            continue
+        # No resolved cast: this milestone is atmosphere. Do not hard-stop
+        # planning because a fake name such as "combine" was never a person.
+        # MAESTRO_STRICT_NARRATIVE=1 still requires every upstream actor.
+        if not _lah_strict_narrative() and not _lah_event_has_cast_actor(event):
             continue
         row_event = _event_with_row_actor_identity(row, event)
         positions = _event_coverage_positions(prompt, row_event)
