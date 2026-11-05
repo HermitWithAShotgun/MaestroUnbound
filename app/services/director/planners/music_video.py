@@ -2309,7 +2309,29 @@ def _lah_align_typed_lyrics(scene_description: str, lyrics, typed_sheet=None):
     first_vocal = float(segs[0].get("start", 0) or 0)
     last_vocal = float(segs[-1].get("end", 0) or 0)
     words_per_line = [max(1, len([w for w in l.split() if norm(w)])) for l in typed]
-    if len(spans) < max(2, len(typed) // 4):
+
+    def _spread_spans():
+        total_words = sum(words_per_line) or 1
+        cursor = first_vocal
+        width = max(last_vocal - first_vocal, 0.3 * len(typed))
+        spread = {}
+        for li, words in enumerate(words_per_line):
+            piece = width * words / total_words
+            spread[li] = (cursor, cursor + max(piece, 1e-3))
+            cursor += piece
+        return spread
+
+    vocal_span = max(0.0, last_vocal - first_vocal)
+    # A transcript that repeats the whole lyric sheet in every window makes
+    # SequenceMatcher pin every typed line inside the first copy. That is a
+    # match on paper and a full-song dump on the first shot. An explicit
+    # Lyrics box is then spread across the real vocal span instead.
+    matched_enough = len(spans) >= max(2, len(typed) // 4)
+    collapsed = False
+    if explicit and matched_enough and len(typed) >= 4 and vocal_span >= 8 and spans:
+        covered = max(pair[1] for pair in spans.values()) - min(pair[0] for pair in spans.values())
+        collapsed = covered < vocal_span * 0.45
+    if not matched_enough:
         if not explicit:
             print(f"[LyricsAlign] only {len(spans)}/{len(typed)} typed lines matched the transcript; keeping Whisper lyrics")
             return lyrics
@@ -2320,14 +2342,13 @@ def _lah_align_typed_lyrics(scene_description: str, lyrics, typed_sheet=None):
             f"[LyricsAlign] only {len(spans)}/{len(typed)} Lyrics-box lines "
             "matched the transcript; keeping the typed words across the vocal span"
         )
-        total_words = sum(words_per_line) or 1
-        cursor = first_vocal
-        width = max(last_vocal - first_vocal, 0.3 * len(typed))
-        spans = {}
-        for li, words in enumerate(words_per_line):
-            piece = width * words / total_words
-            spans[li] = (cursor, cursor + max(piece, 0.3))
-            cursor += piece
+        spans = _spread_spans()
+    elif collapsed:
+        print(
+            f"[LyricsAlign] {len(spans)}/{len(typed)} Lyrics-box lines matched "
+            "inside a short slice of the vocal span; spreading the typed words"
+        )
+        spans = _spread_spans()
     out = []
     for li, line in enumerate(typed):
         if li in spans:

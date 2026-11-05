@@ -3224,17 +3224,57 @@ function ReviewShotPromptsToggle({ disabled }: { disabled: boolean }) {
   )
 }
 
+function normalizeLyricText(value: string): string {
+  return value.replace(/\s+/g, ' ').trim()
+}
+
+function isEntireLyricPaste(
+  value: string,
+  lyrics: { text: string }[] | null | undefined,
+  typedLyrics?: string,
+  shotCount = 0,
+): boolean {
+  if (shotCount <= 1) return false
+  const normalized = normalizeLyricText(value)
+  if (!normalized) return false
+  const typed = normalizeLyricText(typedLyrics || '')
+  if (typed && normalized === typed && typed.split(' ').length > 4) return true
+  const lines = (lyrics || []).map(line => line.text.trim()).filter(Boolean)
+  if (lines.length < 2) return false
+  return normalized === normalizeLyricText(lines.join(' '))
+}
+
 function sungWordsForShot(
   clip: { start: number; end: number; sung_lyrics?: string } | undefined,
   lyrics: { start: number; end: number; text: string }[] | null | undefined,
+  typedLyrics?: string,
+  shotCount = 0,
 ): string {
-  if (clip?.sung_lyrics?.trim()) return clip.sung_lyrics.trim()
-  if (!clip || !lyrics?.length) return ''
-  return lyrics
-    .filter(line => line.text && line.start < clip.end && line.end > clip.start)
-    .map(line => line.text.trim())
-    .filter(Boolean)
-    .join(' ')
+  const timed = !clip || !lyrics?.length
+    ? ''
+    : lyrics
+      .filter(line => line.text && line.start < clip.end && line.end > clip.start)
+      .map(line => line.text.trim())
+      .filter(Boolean)
+      .join(' ')
+  const stored = clip?.sung_lyrics?.trim() || ''
+  if (stored && !isEntireLyricPaste(stored, lyrics, typedLyrics, shotCount)) return stored
+  if (timed && isEntireLyricPaste(timed, lyrics, typedLyrics, shotCount)) return ''
+  return timed
+}
+
+function lyricForReviewShot(
+  plan: { _lah_sung_lyrics?: string },
+  clip: { start: number; end: number; sung_lyrics?: string } | undefined,
+  lyrics: { start: number; end: number; text: string }[] | null | undefined,
+  typedLyrics: string,
+  shotCount: number,
+): string {
+  const windowLyric = sungWordsForShot(clip, lyrics, typedLyrics, shotCount)
+  const stored = (plan._lah_sung_lyrics || '').trim()
+  return stored && !isEntireLyricPaste(stored, lyrics, typedLyrics, shotCount)
+    ? stored
+    : windowLyric
 }
 
 function promptList(value: unknown): string[] {
@@ -3272,6 +3312,7 @@ function ShotPromptReview({
   const plans = useStore(s => s.directorClipPlans)
   const plannedClips = useStore(s => s.directorPlannedClips)
   const analysis = useStore(s => s.directorAnalysis)
+  const typedLyrics = useStore(s => s.directorTypedLyrics)
   const pipelineStatus = useStore(s => s.pipelineStatus)
   const continuePipeline = useStore(s => s.continuePipeline)
   const stopPipeline = useStore(s => s.stopPipeline)
@@ -3282,7 +3323,27 @@ function ShotPromptReview({
   const live = pipelineStatus?.status === 'paused' && pipelineStatus.pause_reason === 'awaiting_review'
 
   useEffect(() => {
-    if (drafts || plans.length === 0) return
+    if (plans.length === 0) return
+    const lyricAt = (index: number) => lyricForReviewShot(
+      plans[index], plannedClips[index], analysis?.lyrics, typedLyrics, plans.length,
+    )
+    if (drafts) {
+      // The first paint can happen before the sliced lines arrive. Replace
+      // only a field that is still the whole paste, and leave real edits.
+      setDrafts(current => {
+        if (!current) return current
+        let changed = false
+        const next = current.map((draft, index) => {
+          const slice = lyricAt(index)
+          if (!slice || slice === draft.sungLyrics) return draft
+          if (!isEntireLyricPaste(draft.sungLyrics, analysis?.lyrics, typedLyrics, plans.length)) return draft
+          changed = true
+          return { ...draft, sungLyrics: slice }
+        })
+        return changed ? next : current
+      })
+      return
+    }
     setDrafts(plans.map((plan, index) => {
       const windows = promptList(plan.window_prompts)
       const keyframes = promptList(plan.keyframe_prompts)
@@ -3294,8 +3355,7 @@ function ShotPromptReview({
         windows,
         keyframes,
         negativePrompt: plan.negative_prompt || '',
-        sungLyrics: plan._lah_sung_lyrics
-          || sungWordsForShot(plannedClips[index], analysis?.lyrics),
+        sungLyrics: lyricAt(index),
         showImage: usesShotImages && (Boolean(plan.image_prompt) || usesShotImages),
         showKeyframes: usesShotImages && keyframes.length > 0,
         showNegative: Boolean(plan.negative_prompt?.trim()),
@@ -3303,7 +3363,7 @@ function ShotPromptReview({
         imageLocked: !live && (rendered || hasImage),
       }
     }))
-  }, [analysis?.lyrics, drafts, live, pipelineStatus, plannedClips, plans, usesShotImages])
+  }, [analysis?.lyrics, drafts, live, pipelineStatus, plannedClips, plans, typedLyrics, usesShotImages])
 
   const updateDraft = (index: number, patch: Partial<ShotReviewDraft>) => {
     setDrafts(current => current?.map((draft, draftIndex) => (
@@ -3362,8 +3422,9 @@ function ShotPromptReview({
         if (draft.showNegative && draft.negativePrompt !== (plan.negative_prompt || '')) {
           update.negative_prompt = draft.negativePrompt
         }
-        const previousLyric = plan._lah_sung_lyrics
-          || sungWordsForShot(plannedClips[index], analysis?.lyrics)
+        const previousLyric = lyricForReviewShot(
+          plan, plannedClips[index], analysis?.lyrics, typedLyrics, plans.length,
+        )
         if (!draft.videoLocked && draft.sungLyrics !== previousLyric) {
           update.sung_lyrics = draft.sungLyrics
         }

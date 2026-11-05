@@ -5542,6 +5542,7 @@ def get_pipeline_status(pid: str, out_dir: str) -> Optional[dict]:
                 clip.get("_director_prompt_user_edited")
             ),
             "_director_visual_style": clip.get("_director_visual_style", ""),
+            "_lah_sung_lyrics": clip.get("_lah_sung_lyrics", "") or "",
         } for clip in clips],
         "clip_videos": [
             clip.get("video_filename") or "" for clip in clips
@@ -5605,39 +5606,199 @@ def _lah_review_requested(params: dict) -> bool:
     return bool(params.get("review_shot_prompts"))
 
 
-def _lah_attach_sung_lyrics(planned_clips, lyrics) -> None:
-    """Copy the words sung inside each shot onto that shot, when timing exists."""
-    if not isinstance(planned_clips, list) or not isinstance(lyrics, list):
-        return
-    for clip in planned_clips:
+def _lah_norm_lyric_text(text) -> str:
+    return " ".join(str(text or "").split())
+
+
+def _lah_lyric_windows(planned_clips):
+    windows = []
+    for clip in planned_clips or []:
         if not isinstance(clip, dict):
-            continue
-        existing = clip.get("sung_lyrics")
-        if isinstance(existing, str) and existing.strip():
+            windows.append(None)
             continue
         try:
             start = float(clip.get("start") or 0)
             end = float(clip.get("end") or 0)
         except (TypeError, ValueError):
+            windows.append(None)
+            continue
+        windows.append((start, end) if end > start else None)
+    return windows
+
+
+def _lah_expand_lyric_lines(lyrics) -> list:
+    """One timed row per lyric line, even when a transcript row holds the paste."""
+    if not isinstance(lyrics, list):
+        return []
+    tag = re.compile(r"^\s*\[[^\]]{1,40}\]\s*$")
+    heading = re.compile(
+        r"^\s*(?:#+\s*)?(?:(?:song|typed)\s+)?lyrics?\s*:?\s*$",
+        re.I,
+    )
+    expanded = []
+    for line in lyrics:
+        if not isinstance(line, dict):
+            continue
+        try:
+            start = float(line.get("start") or 0)
+            end = float(line.get("end") or 0)
+        except (TypeError, ValueError):
             continue
         if end <= start:
             continue
         parts = []
-        for line in lyrics:
-            if not isinstance(line, dict):
+        for raw in str(line.get("text") or "").splitlines():
+            stripped = raw.strip()
+            if not stripped or tag.match(stripped) or heading.match(stripped):
                 continue
-            text = str(line.get("text") or "").strip()
-            if not text:
-                continue
-            try:
-                line_start = float(line.get("start") or 0)
-                line_end = float(line.get("end") or 0)
-            except (TypeError, ValueError):
-                continue
+            parts.append(stripped)
+        if not parts:
+            continue
+        if len(parts) == 1:
+            expanded.append({
+                "start": start,
+                "end": end,
+                "text": parts[0],
+                "speaker": line.get("speaker"),
+            })
+            continue
+        weights = [max(1, len(part.split())) for part in parts]
+        total = sum(weights) or 1
+        cursor = start
+        width = end - start
+        for part, weight in zip(parts, weights):
+            piece = width * weight / total
+            expanded.append({
+                "start": cursor,
+                "end": cursor + piece,
+                "text": part,
+                "speaker": line.get("speaker"),
+            })
+            cursor += piece
+    return expanded
+
+
+def _lah_is_full_lyric_dump(text, lines, typed_sheet) -> bool:
+    """True when a shot is holding the whole lyric paste instead of its slice."""
+    normalized = _lah_norm_lyric_text(text)
+    if not normalized:
+        return False
+    try:
+        from services.director.planners.music_video import _lah_sheet_lines
+        sheet = _lah_norm_lyric_text(" ".join(_lah_sheet_lines(typed_sheet)))
+    except Exception:
+        sheet = ""
+    if sheet and normalized == sheet and len(sheet.split()) > 4:
+        return True
+    joined = _lah_norm_lyric_text(" ".join(
+        str(line.get("text") or "") for line in lines if str(line.get("text") or "").strip()
+    ))
+    return bool(joined) and normalized == joined and len(lines) > 1
+
+
+def _lah_line_text_for_shot(text, line_start, line_end, shot_start, shot_end, windows, typed_sheet) -> str:
+    """Keep a line that merely crosses a cut. Divide a line that covers the song."""
+    words = str(text or "").split()
+    if not words:
+        return ""
+    overlapping = [
+        window for window in windows
+        if window and line_start < window[1] and line_end > window[0]
+    ]
+    longest = max((window[1] - window[0] for window in overlapping), default=line_end - line_start)
+    entire_sheet = _lah_is_full_lyric_dump(text, [{"text": text}], typed_sheet)
+    covers_song = entire_sheet or len(overlapping) > 2 or (
+        len(overlapping) > 1
+        and len(words) > 8
+        and (line_end - line_start) > longest * 1.25
+    )
+    if not covers_song:
+        return " ".join(words)
+    chosen = []
+    duration = max(line_end - line_start, 1e-6)
+    last_window = overlapping[-1] if overlapping else None
+    for index, word in enumerate(words):
+        center = line_start + duration * (index + 0.5) / len(words)
+        in_shot = shot_start <= center < shot_end
+        if not in_shot and last_window and (shot_start, shot_end) == last_window:
+            in_shot = shot_start <= center <= shot_end + 1e-6
+        if in_shot:
+            chosen.append(word)
+    return " ".join(chosen)
+
+
+def _lah_attach_sung_lyrics(planned_clips, lyrics, typed_sheet=None) -> None:
+    """Copy the words sung inside each shot onto that shot, when timing exists.
+
+    A line that only crosses a cut stays whole on both shots. A line that is
+    the entire lyric paste, or that stretches across the song, is divided by
+    time so every shot does not show the same full text. An existing line is
+    left in place unless it is that full paste; review edits stay put.
+    """
+    if not isinstance(planned_clips, list) or not isinstance(lyrics, list):
+        return
+    lines = _lah_expand_lyric_lines(lyrics)
+    windows = _lah_lyric_windows(planned_clips)
+    for clip, window in zip(planned_clips, windows):
+        if not isinstance(clip, dict) or window is None:
+            continue
+        start, end = window
+        existing = clip.get("sung_lyrics")
+        if (
+            isinstance(existing, str)
+            and existing.strip()
+            and not _lah_is_full_lyric_dump(existing, lines, typed_sheet)
+        ):
+            continue
+        parts = []
+        for line in lines:
+            line_start = float(line["start"])
+            line_end = float(line["end"])
             if line_start < end and line_end > start:
-                parts.append(text)
+                piece = _lah_line_text_for_shot(
+                    line["text"], line_start, line_end, start, end, windows, typed_sheet,
+                )
+                if piece:
+                    parts.append(piece)
         if parts:
             clip["sung_lyrics"] = " ".join(parts)
+        elif isinstance(existing, str) and existing.strip():
+            clip["sung_lyrics"] = ""
+
+
+def _lah_refresh_aligned_lyrics(params) -> None:
+    """Replace Whisper wording with the Lyrics box before shots are sliced.
+
+    Planning already does this. Prepared revisions skip planning, so review
+    aligns again here. A second pass over an already aligned list keeps the
+    times from the first pass.
+    """
+    if not isinstance(params, dict) or params.get("pipeline_type", "music_video") != "music_video":
+        return
+    if os.environ.get("MAESTRO_TYPED_LYRICS", "1") == "0":
+        return
+    try:
+        from services.director.planners.music_video import _lah_align_typed_lyrics
+        corrected = _lah_align_typed_lyrics(
+            str(params.get("scene_description") or ""),
+            params.get("lyrics"),
+            params.get("typed_lyrics"),
+        )
+    except Exception as exc:
+        print(f"[LyricsAlign] review skipped: {exc}")
+        return
+    if isinstance(corrected, list):
+        params["lyrics"] = corrected
+
+
+def _lah_apply_shot_sung_lyrics(planned_clips, clip_plans, params) -> None:
+    """Put each shot's lyric slice on the timeline and the review plan."""
+    if isinstance(params, dict):
+        _lah_refresh_aligned_lyrics(params)
+    lyrics = params.get("lyrics") if isinstance(params, dict) else None
+    typed_sheet = params.get("typed_lyrics") if isinstance(params, dict) else None
+    _lah_attach_sung_lyrics(planned_clips, lyrics, typed_sheet)
+    _lah_copy_sung_lyrics_onto_plans(clip_plans, planned_clips)
 
 
 def _lah_copy_sung_lyrics_onto_plans(clip_plans, planned_clips) -> None:
@@ -5880,7 +6041,7 @@ def _lah_pause_for_shot_review(
     current = _pipelines.get(pid)
     if not current or current.get("status") == "cancelled":
         return clip_plans, params
-    _lah_attach_sung_lyrics(planned_clips, params.get("lyrics"))
+    _lah_apply_shot_sung_lyrics(planned_clips, clip_plans, params)
     _update_pipeline(
         pid,
         status="paused",
@@ -6561,8 +6722,7 @@ def _run_pipeline(pid: str, resume: bool = False):
         # _lah_: the review list reads sung_lyrics off each shot. Attach the
         # corrected transcript before the plan is published, so the first
         # status poll is not still showing Whisper.
-        _lah_attach_sung_lyrics(planned_clips, params.get("lyrics"))
-        _lah_copy_sung_lyrics_onto_plans(clip_plans, planned_clips)
+        _lah_apply_shot_sung_lyrics(planned_clips, clip_plans, params)
         _update_pipeline(
             pid,
             clip_plans=clip_plans,
