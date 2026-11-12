@@ -4,11 +4,36 @@ Private fork of [Blizaine/Maestro](https://github.com/Blizaine/Maestro) for Herm
 
 `main` began as a full-history mirror of upstream `main`, so a later `git merge upstream/main` stays an ordinary merge. Merged pull requests on this repo add the Unbound fixes on top of that history. New local work still lands through a pull request. `upstream-dev` is a snapshot of upstream's `dev` branch and is not where local fixes land.
 
+## Upstream sync — v4.1.1
+
+This fork is synced to Maestro **v4.1.1**, upstream `main` tip `ae94a2d0da9d8ebf892e00addb0c42dd3da8fb69` ("Release Maestro v4.1.1 with H3 Image VRAM fix"). That is an ordinary merge of `upstream/main`, 14 commits after the v4.0.0 sync at `005186c309f25e2477c57c9cc8a30b3c2fda5183`. `VERSION` is `4.1.1`. `LICENSE` and `app/LICENSE.txt` were left as upstream has them.
+
+One local patch was dropped. The rest still sit beside upstream's changes.
+
+### Dropped: whole-song outline autorepair
+
+`_lah_repair_music_arc_assignments` and `MAESTRO_MUSIC_ARC_AUTOREPAIR` are gone. Upstream commit `1260f0d` ("Add November H3 workflows, Director final takes and video finishing") already repairs a bad `source_event_clips` map. When keys, order, or indices are wrong, planning asks once for a map-only fix and keeps the beats locked. The repaired map is accepted only when each event lands on a beat that actually shows that action. The prompt tells the model not to guess.
+
+The local repair did guess: it dropped unknown ids, filled missing ones between their neighbors, clamped indices, and forced them into source order. That could park a later event on a clip that never performs it, and it ran before the new check, so the focused repair never got a chance. `MAESTRO_STRICT_NARRATIVE=1` no longer has to turn that repair off, because the repair is not there. The switch still turns off the music-narrative filters below.
+
+A boolean or other non-integer index is no longer an immediate hard failure. Upstream sends that map back for the same one-shot repair.
+
+### Kept beside upstream source-action validation
+
+`42a2e41` ("Fix PDD BF16 heads and Director source-action validation") does not replace the H3 music-narrative filters in `music_narrative.py`. It adds two checks the local filters do not do:
+
+- A pronoun can inherit an actor from the immediately previous simple sentence (`The wizard is the star. He is dropping...`). Quotes, directives, coordinated clauses, and sentences with more than one possible character do not carry an actor forward.
+- `drops X from Y` and `drops X out of Y` match only when the actor, the object, and the origin agree. Reported, negated, and future mentions do not count.
+
+The local filters still drop repeated walks, camera headings, instruction lines, function-word actors (`for`, `combine`), director-verb style lines, Engrish fragments (`earth move shoots`), and a shot-size label glued to a still life (`Close details: cracked glass, ...`). `MAESTRO_STRICT_NARRATIVE=1` still turns those filters off. `MAESTRO_NARRATIVE_MAX_EVENTS` and `MAESTRO_NARRATIVE_STORY_ORDER` are unchanged.
+
+Other local blocks are unchanged: remote nonce and token guard, physical-ledger skip, clip-field fillers, lyric sync and the Lyrics box, canonical wardrobe, review-shot-prompts, Edit setup & re-plan, per-shot Flux character refs, and `_director_stable_seed`.
+
 ## Upstream sync — v4.0.0
 
 The fork's common ancestor with upstream is `05f5677ff30e8fd4d1ad890be8752ee9ef4f6583` ("Organize repository layout and protect private maintainer notes"). The owner's Windows install was already on that commit when the local patches were written. It was upstream `main` at the time (Maestro 3.2.5). Its parent is `78a376fa30baeed361c9a4df34182deee0367cd4` ("Refresh README overview, screenshot and update history"). The layout commit does not change the Python files the first patches touched.
 
-This fork is synced to Maestro **v4.0.0**, upstream `main` tip `005186c309f25e2477c57c9cc8a30b3c2fda5183` ("Release Maestro v4.0.0 on Main and Dev"). That is an ordinary merge of `upstream/main`, about 156 commits after `05f5677`. `VERSION` is `4.0.0`. `LICENSE` and `app/LICENSE.txt` were left as upstream has them.
+The v4.0.0 sync merged upstream `main` tip `005186c309f25e2477c57c9cc8a30b3c2fda5183` ("Release Maestro v4.0.0 on Main and Dev"). That was an ordinary merge, about 156 commits after `05f5677`. `VERSION` at that sync was `4.0.0`.
 
 No Unbound patch was dropped. Upstream's v4.0.0 changes sit beside the local blocks:
 
@@ -49,7 +74,7 @@ H3 planning extracts ordered story milestones from the brief, assigns each one t
 - A style instruction is not a cast member and not a milestone. `VISUAL APPROACH AND CONTINUITY` followed by `Combine grounded industrial-war imagery with cosmic Norse mythology:` was stored as source event M1 whose actor was `combine`, because a capitalized sentence-initial instruction is parsed as a proper name and then glued to a later verb (`burns`, `walks`, …). Director verbs at the start of a sentence (`combine`, `reveal`, `establish`, `show`, `cut`, `match`, and the same kind of briefing verb) are never actors. If that sentence has no person, creature, or other resolved subject, it produces no M-event. `Show the sailor boarding the boat` still keeps the sailor. An event that never resolved a cast actor does not hard-stop planning; a real subject plus verb still does. `MAESTRO_STRICT_NARRATIVE=1` keeps the upstream reading, including actor `combine`.
 - A noun phrase with a stray verb glued on is not a person. Generated shot text `[Shot 2] At 00:05.200, the camera shifts to a tight macro shot of cracked concrete ruins where earth move shoots emerge in the cracks, small vibrant green leaves pushing upward through the grit.` was not in the brief. `shoots emerge` is new growth, not someone firing, and `earth move` / `shifts` are not actors a later clip has to show before milestone M9. The same rule drops `feel the earth move`, `the camera shifts`, and `the world turn` when no character owns the verb. A later character still owns the real action (`before the woman runs`). `The soldier shoots a gun`, `The ship sails`, and `The woman walks` stay. `MAESTRO_STRICT_NARRATIVE=1` keeps the upstream actors.
 - A shot-size label in the same sentence as a still life is not a milestone. This brief produced a usable shot before v4 and then failed planning: `Reveal the scale of the devastation gradually, then cut on the first strong musical accents to close details: cracked glass, abandoned phones, rusted barricades, and a black raven watching from a rusty steel beam. Establish a restrained, ominous pace before the vocals enter.` `close` is also the verb in `closes the gate`, so the still life became source event M2 and the assigned clip had to perform that verb family. The words after the colon are set dressing. `Establish` was also kept as the actor of `enter`, which would require a person named Establish to walk in when the vocals start. Neither is a milestone. `Close shot`, `Tight shot`, `Detail shot`, and `Macro shot` had the same problem through `shot`, which is also the attack verb. `The woman closes the steel gate`, `The sailor opens a door`, `The dancers enter a dance battle`, and a real walk stay. `MAESTRO_STRICT_NARRATIVE=1` keeps the upstream reading. The v4 source-contract presentation filter does not apply here: that ledger uses `E` ids and only drops a few standalone format labels.
-- Whole-song outline assignment is repaired before it is checked. Unknown event ids are dropped, the first copy of an id wins, a missing id is placed between its neighbors, and clip indices are clamped into range and made nondecreasing in source order. `MAESTRO_MUSIC_ARC_AUTOREPAIR=0` restores the hard failure (`music arc must assign every contract source_event_id exactly once and in source order`). `MAESTRO_STRICT_NARRATIVE=1` restores that hard failure too. A boolean or other non-integer index is still an error. Read on each call.
+- Whole-song outline assignment is no longer repaired locally. See the v4.1.1 sync note. Unknown ids, missing ids, backwards indices, and non-integer indices go through upstream's one-shot `source_event_clips` repair. `MAESTRO_MUSIC_ARC_AUTOREPAIR` is not read.
 - The future-order check skips those weak milestones. The same generic ongoing actions do not hard-fail when an earlier clip shows that motion, including when the only match is in `ending_beat`. Climbing, boarding, flight, attack, and the other story actions still hard-fail. The clip that is actually assigned a walk must still show it. `MAESTRO_STRICT_NARRATIVE=1` restores the upstream hard fail for every milestone.
 - `MAESTRO_NARRATIVE_STORY_ORDER=0` skips the future-order hard fail entirely, including when strict mode is on. Assigned-action checks and the boarding-state checks still run.
 
@@ -119,6 +144,8 @@ git merge upstream/main
 Upstream history is already this repo's history, so the merge is a normal fast-forward when nobody has committed on `main`. If a local pull request has been merged into `main`, git will merge and may conflict.
 
 Conflicts usually sit inside the `_lah_` / `_LAH_` blocks, `_director_stable_seed`, the no-reference branch of `build_character_rules_block`, or the few call sites next to them (`reasoning_effort`, the remote completion request, `ignore_physical_state_ledger`, the outline prompt, clip-row validation, `lyric_visual_policy`, the generation `"seed"` fields). Keep both sides when upstream changed surrounding code and the local block still applies. Re-read the switches above after a messy merge so a conflict resolution does not drop an env-var check.
+
+Do not put a local clamp back in front of `EventMapRepairRequired` in `music_video.py`. The v4.1.1 sync removed that guess so a bad `source_event_clips` map can take upstream's one-shot repair.
 
 Then:
 

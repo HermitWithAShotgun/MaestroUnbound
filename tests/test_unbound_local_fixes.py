@@ -25,7 +25,6 @@ from services.director.planners.music_video import (
     MusicVideoPlanner,
     _lah_align_typed_lyrics,
     _lah_extract_typed_lyrics,
-    _lah_repair_music_arc_assignments,
 )
 from services import llm_service
 
@@ -816,23 +815,12 @@ class EnhancerBriefTests(unittest.TestCase):
             uncapped = build_music_narrative_contract(source)["events"]
         self.assertEqual(len(uncapped), 13)
 
-    def test_arc_autorepair_makes_a_backwards_assignment_usable(self):
-        repaired = _lah_repair_music_arc_assignments(
-            [("M2", 0), ("M2", 3), ("M9", 1), ("M1", 0), ("M3", 1), ("M4", 0)],
-            ["M1", "M2", "M3", "M4"],
-            4,
-        )
-        self.assertEqual(repaired, {"M1": 0, "M2": 0, "M3": 1, "M4": 1})
-        missing = _lah_repair_music_arc_assignments(
-            {"M1": 0, "M3": 3, "M9": 2},
-            ["M1", "M2", "M3", "M4"],
-            4,
-        )
-        self.assertEqual(missing, {"M1": 0, "M2": 0, "M3": 3, "M4": 3})
-        self.assertEqual(
-            _lah_repair_music_arc_assignments({"M1": 99, "M2": -4}, ["M1", "M2"], 4),
-            {"M1": 3, "M2": 3},
-        )
+    def test_backwards_event_map_is_not_locally_guessed(self):
+        """A backwards source_event_clips map is not clamped into a finished plan.
+
+        v4.1 asks once for a source-faithful map repair instead. The old local
+        fill would have turned this payload into a checkpointed outline.
+        """
 
         contract = {
             "source": "A woman, a warrior, and a sailor.",
@@ -844,45 +832,28 @@ class EnhancerBriefTests(unittest.TestCase):
             ],
         }
         clips = [{"start": index * 8, "end": (index + 1) * 8, "label": "verse"} for index in range(4)]
-        beats = _outline_beats(4)
         backwards = {
-            "beats": beats,
+            "beats": _outline_beats(4),
             "source_event_clips": {"M1": 0, "M2": 0, "M3": 1, "M4": 0, "M9": 3},
         }
-        ordered_keys = {
-            "beats": beats,
-            "source_event_clips": {"M1": 0, "M2": 0, "M3": 1, "M4": 0},
-        }
-
-        def planner_for(tag):
-            planner = MusicVideoPlanner(llm_generate=lambda **_kw: "[]")
-            planner._configure_planning_runtime(
-                {}, kind="music_video", fingerprint_payload={"arc": tag},
-            )
-            planner._music_narrative_contract = contract
-            planner._use_lyrics_context = False
-            return planner
-
-        planner = planner_for("repair")
-        with _Env(MAESTRO_MUSIC_ARC_AUTOREPAIR=None, MAESTRO_STRICT_NARRATIVE=None), \
-                patch.object(planner, "_call_llm_json", return_value=backwards):
-            result = planner._plan_music_arc(clips, contract["source"])
-        self.assertEqual(
-            [row["source_event_ids"] for row in result],
-            [["M1", "M2"], ["M3", "M4"], [], []],
+        planner = MusicVideoPlanner(llm_generate=lambda **_kw: "[]")
+        planner._configure_planning_runtime(
+            {}, kind="music_video", fingerprint_payload={"arc": "no-guess"},
         )
+        planner._music_narrative_contract = contract
+        planner._use_lyrics_context = False
+        calls = []
 
-        planner = planner_for("strict-off")
-        with _Env(MAESTRO_MUSIC_ARC_AUTOREPAIR="0"), \
-                patch.object(planner, "_call_llm_json", return_value=ordered_keys):
-            with self.assertRaisesRegex(RuntimeError, "exactly once and in source order"):
-                planner._plan_music_arc(clips, contract["source"])
+        def generate(**kwargs):
+            calls.append(kwargs)
+            return backwards
 
-        planner = planner_for("strict")
-        with _Env(MAESTRO_STRICT_NARRATIVE="1", MAESTRO_MUSIC_ARC_AUTOREPAIR=None), \
-                patch.object(planner, "_call_llm_json", return_value=ordered_keys):
-            with self.assertRaisesRegex(RuntimeError, "exactly once and in source order"):
+        with patch.object(planner, "_call_llm_json", side_effect=generate):
+            with self.assertRaisesRegex(RuntimeError, "source_event_clips invalid"):
                 planner._plan_music_arc(clips, contract["source"])
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertIn("Repair only source_event_clips", calls[1]["user_prompt"])
+        self.assertNotIn("music_creative_arc", planner._planning_resume_checkpoint)
 
 
 class LyricSyncTests(unittest.TestCase):
