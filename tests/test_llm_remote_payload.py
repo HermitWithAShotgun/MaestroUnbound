@@ -18,7 +18,10 @@ if _APP not in sys.path:
     sys.path.insert(0, _APP)
 
 from services import llm_service
-from services.director.planners.music_video import MusicVideoPlanner
+from services.director.planners.music_video import (
+    MusicVideoPlanner,
+    _music_shot_schema,
+)
 
 
 def _llama_payload():
@@ -89,8 +92,6 @@ class TestFinalizePayload(unittest.TestCase):
             "min_p",
             "repeat_penalty",
             "repeat_last_n",
-            "enable_thinking",
-            "chat_template_kwargs",
         ):
             with self.subTest(field=field):
                 self.assertNotIn(field, output)
@@ -130,6 +131,31 @@ class TestFinalizePayload(unittest.TestCase):
         output = self._finalize("remote", _llama_payload())
         self.assertTrue(set(output).issubset(llm_service._OPENAI_CHAT_FIELDS))
 
+    def test_remote_keeps_forced_off_thinking_controls(self):
+        # Director's JSON calls request thinking off. TensorFold only honors
+        # that through chat_template_kwargs, so both fields must survive
+        # OpenAI-compatible payload translation.
+        output = self._finalize(
+            "remote",
+            _llama_payload(),
+            model_id="Qwen3.8-Flash-Next",
+            remote_url="http://192.168.1.94:8888/v1",
+        )
+        self.assertIs(output["enable_thinking"], False)
+        self.assertEqual(output["chat_template_kwargs"], {"enable_thinking": False})
+
+    def test_remote_still_drops_thinking_on_controls(self):
+        # Creative calls must not be changed: a thinking-enabled model keeps
+        # its own default and does not receive extra chat-template fields.
+        payload = _llama_payload()
+        payload["enable_thinking"] = True
+        payload["chat_template_kwargs"] = {"enable_thinking": True}
+
+        output = self._finalize("remote", payload)
+
+        self.assertNotIn("enable_thinking", output)
+        self.assertNotIn("chat_template_kwargs", output)
+
     def test_gemini_compatible_endpoint_drops_only_unsupported_penalties(self):
         payload = _llama_payload()
         payload.update(frequency_penalty=0.3, presence_penalty=0.2)
@@ -156,6 +182,296 @@ class TestFinalizePayload(unittest.TestCase):
         for output in (remote, openai):
             self.assertEqual(output["frequency_penalty"], 0.3)
             self.assertEqual(output["presence_penalty"], 0.2)
+
+
+class TestRemotePenaltyCompatibility(unittest.TestCase):
+    """Self-hosted gates that reject sampling penalties (e.g. TensorFold)."""
+
+    ENDPOINT = "http://192.168.1.94:8888/v1"
+    REJECTION = (
+        b'{"error":{"message":"presence_penalty and frequency_penalty are '
+        b"not supported by backend 'cuda': send 0 or leave them out\"}}"
+    )
+
+    def setUp(self):
+        self.saved = (
+            llm_service._provider, llm_service._model_id, llm_service._remote_url,
+            llm_service._api_key, llm_service._device, llm_service._server_port,
+            llm_service._vision_available, llm_service._process,
+            set(llm_service._penalty_rejected_endpoints),
+        )
+        llm_service._penalty_rejected_endpoints.clear()
+        llm_service._provider = "remote"
+        llm_service._model_id = "remote-model"
+        llm_service._remote_url = self.ENDPOINT
+        llm_service._api_key = ""
+        llm_service._device = "remote"
+        llm_service._server_port = 0
+        llm_service._vision_available = True
+        llm_service._process = None
+
+    def tearDown(self):
+        (
+            llm_service._provider, llm_service._model_id, llm_service._remote_url,
+            llm_service._api_key, llm_service._device, llm_service._server_port,
+            llm_service._vision_available, llm_service._process, endpoints,
+        ) = self.saved
+        llm_service._penalty_rejected_endpoints.clear()
+        llm_service._penalty_rejected_endpoints.update(endpoints)
+
+    @staticmethod
+    def _response(status, body):
+        response = requests.Response()
+        response.status_code = status
+        response.url = f"{TestRemotePenaltyCompatibility.ENDPOINT}/v1/chat/completions"
+        response._content = body
+        return response
+
+    def _error(self, status, body):
+        try:
+            self._response(status, body).raise_for_status()
+        except requests.exceptions.RequestException as exc:
+            return exc
+        raise AssertionError("expected raise_for_status to fail")
+
+    def test_only_explicit_penalty_rejections_are_remembered(self):
+        unrelated = self._error(400, b'{"error":{"message":"model not found"}}')
+        self.assertFalse(llm_service._note_penalty_rejection(unrelated))
+        self.assertFalse(llm_service._penalty_rejected_endpoints)
+
+        rejected = self._error(400, self.REJECTION)
+        self.assertTrue(llm_service._note_penalty_rejection(rejected))
+        self.assertEqual(
+            llm_service._penalty_rejected_endpoints,
+            {f"remote:{self.ENDPOINT}"},
+        )
+        self.assertTrue(llm_service._note_penalty_rejection(rejected))
+        self.assertEqual(len(llm_service._penalty_rejected_endpoints), 1)
+
+    def test_finalizer_drops_penalties_only_for_the_rejecting_endpoint(self):
+        payload = _llama_payload()
+        payload.update(frequency_penalty=0.3, presence_penalty=0.2)
+        llm_service._note_penalty_rejection(self._error(400, self.REJECTION))
+
+        rejected = llm_service._finalize_payload(payload)
+        self.assertNotIn("frequency_penalty", rejected)
+        self.assertNotIn("presence_penalty", rejected)
+        self.assertEqual(rejected["temperature"], 0.7)
+
+        llm_service._remote_url = "http://192.168.1.95:1234/v1"
+        other = llm_service._finalize_payload(payload)
+        self.assertEqual(other["frequency_penalty"], 0.3)
+        self.assertEqual(other["presence_penalty"], 0.2)
+
+    def test_generate_retries_without_penalties_then_stays_compatible(self):
+        sent = []
+
+        def post(_url, **kwargs):
+            sent.append(kwargs["json"])
+            if len(sent) == 1:
+                return self._response(400, self.REJECTION)
+            body = {
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": {},
+            }
+            return self._response(200, json.dumps(body).encode("utf-8"))
+
+        with ExitStack() as stack:
+            for patcher in (
+                patch.object(llm_service, "_cancel_idle_timer"),
+                patch.object(llm_service, "_reset_idle_timer"),
+                patch.object(
+                    llm_service, "_prepare_thinking",
+                    side_effect=lambda system, enabled, budget: (system, enabled, budget),
+                ),
+                patch.object(llm_service, "record_payload", side_effect=lambda payload, **_kwargs: payload),
+                patch.object(llm_service, "record_response"),
+                patch.object(llm_service, "record_metrics"),
+                patch.object(llm_service.requests, "post", side_effect=post),
+            ):
+                stack.enter_context(patcher)
+            self.assertEqual(
+                llm_service.generate("test", frequency_penalty=0.3, presence_penalty=0.1),
+                "ok",
+            )
+            # The endpoint capability is sticky: the next call sends no penalties.
+            self.assertEqual(
+                llm_service.generate("test", frequency_penalty=0.3, presence_penalty=0.1),
+                "ok",
+            )
+
+        self.assertEqual(len(sent), 3)
+        self.assertEqual(sent[0]["frequency_penalty"], 0.3)
+        self.assertEqual(sent[0]["presence_penalty"], 0.1)
+        for request_body in sent[1:]:
+            self.assertNotIn("frequency_penalty", request_body)
+            self.assertNotIn("presence_penalty", request_body)
+
+    def test_streaming_retries_without_penalties(self):
+        sent = []
+        responses = [
+            self._response(400, self.REJECTION),
+            _TransportResponse(lines=(
+                b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":null}]}',
+                b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
+                b"data: [DONE]",
+            )),
+        ]
+
+        def post(_url, **kwargs):
+            sent.append(kwargs["json"])
+            return responses.pop(0)
+
+        with ExitStack() as stack:
+            for patcher in (
+                patch.object(llm_service, "_cancel_idle_timer"),
+                patch.object(llm_service, "_reset_idle_timer"),
+                patch.object(
+                    llm_service, "_prepare_thinking",
+                    side_effect=lambda system, enabled, budget: (system, enabled, budget),
+                ),
+                patch.object(llm_service, "record_payload", side_effect=lambda payload, **_kwargs: payload),
+                patch.object(llm_service, "record_response"),
+                patch.object(llm_service, "record_metrics"),
+                patch.object(llm_service.requests, "post", side_effect=post),
+                patch(
+                    "services.studio_enhancement.cancellable_lines",
+                    side_effect=lambda resp, **kwargs: resp.iter_lines(**kwargs),
+                ),
+            ):
+                stack.enter_context(patcher)
+            self.assertEqual(
+                llm_service.generate_streaming(
+                    "test", frequency_penalty=0.3, presence_penalty=0.1,
+                ),
+                "ok",
+            )
+
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0]["frequency_penalty"], 0.3)
+        self.assertEqual(sent[0]["presence_penalty"], 0.1)
+        self.assertNotIn("frequency_penalty", sent[1])
+        self.assertNotIn("presence_penalty", sent[1])
+
+
+class TestRemoteThinkingControlCompatibility(unittest.TestCase):
+    """OpenAI-compatible gates that reject Qwen chat-template controls."""
+
+    ENDPOINT = "http://192.168.1.94:8888/v1"
+    REJECTION = (
+        b'{"error":{"message":"Unrecognized request argument: '
+        b'chat_template_kwargs"}}'
+    )
+
+    def setUp(self):
+        self.saved = (
+            llm_service._provider, llm_service._model_id, llm_service._remote_url,
+            llm_service._api_key, llm_service._device, llm_service._server_port,
+            llm_service._vision_available, llm_service._process,
+            set(llm_service._thinking_control_rejected_endpoints),
+        )
+        llm_service._thinking_control_rejected_endpoints.clear()
+        llm_service._provider = "remote"
+        llm_service._model_id = "Qwen3.8-Flash-Next"
+        llm_service._remote_url = self.ENDPOINT
+        llm_service._api_key = ""
+        llm_service._device = "remote"
+        llm_service._server_port = 0
+        llm_service._vision_available = True
+        llm_service._process = None
+
+    def tearDown(self):
+        (
+            llm_service._provider, llm_service._model_id, llm_service._remote_url,
+            llm_service._api_key, llm_service._device, llm_service._server_port,
+            llm_service._vision_available, llm_service._process, endpoints,
+        ) = self.saved
+        llm_service._thinking_control_rejected_endpoints.clear()
+        llm_service._thinking_control_rejected_endpoints.update(endpoints)
+
+    @staticmethod
+    def _response(status, body):
+        response = requests.Response()
+        response.status_code = status
+        response.url = f"{TestRemoteThinkingControlCompatibility.ENDPOINT}/v1/chat/completions"
+        response._content = body
+        return response
+
+    def _error(self, status, body):
+        try:
+            self._response(status, body).raise_for_status()
+        except requests.exceptions.RequestException as exc:
+            return exc
+        raise AssertionError("expected raise_for_status to fail")
+
+    def test_only_explicit_thinking_control_rejections_are_remembered(self):
+        unrelated = self._error(400, b'{"error":{"message":"model not found"}}')
+        self.assertFalse(llm_service._note_thinking_control_rejection(unrelated))
+        self.assertFalse(llm_service._thinking_control_rejected_endpoints)
+
+        rejected = self._error(400, self.REJECTION)
+        self.assertTrue(llm_service._note_thinking_control_rejection(rejected))
+        self.assertEqual(
+            llm_service._thinking_control_rejected_endpoints,
+            {f"remote:{self.ENDPOINT}"},
+        )
+
+    def test_finalizer_drops_thinking_controls_only_for_rejecting_endpoint(self):
+        payload = _llama_payload()
+        llm_service._note_thinking_control_rejection(self._error(400, self.REJECTION))
+
+        rejected = llm_service._finalize_payload(payload)
+        self.assertNotIn("enable_thinking", rejected)
+        self.assertNotIn("chat_template_kwargs", rejected)
+
+        llm_service._remote_url = "http://192.168.1.95:1234/v1"
+        other = llm_service._finalize_payload(payload)
+        self.assertIs(other["enable_thinking"], False)
+        self.assertEqual(other["chat_template_kwargs"], {"enable_thinking": False})
+
+    def test_generate_retries_without_thinking_controls_then_stays_compatible(self):
+        sent = []
+
+        def post(_url, **kwargs):
+            sent.append(kwargs["json"])
+            if len(sent) == 1:
+                return self._response(400, self.REJECTION)
+            body = {
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": {},
+            }
+            return self._response(200, json.dumps(body).encode("utf-8"))
+
+        with ExitStack() as stack:
+            for patcher in (
+                patch.object(llm_service, "_cancel_idle_timer"),
+                patch.object(llm_service, "_reset_idle_timer"),
+                patch.object(
+                    llm_service, "_prepare_thinking",
+                    side_effect=lambda system, enabled, budget: (system, enabled, budget),
+                ),
+                patch.object(llm_service, "record_payload", side_effect=lambda payload, **_kwargs: payload),
+                patch.object(llm_service, "record_response"),
+                patch.object(llm_service, "record_metrics"),
+                patch.object(llm_service.requests, "post", side_effect=post),
+            ):
+                stack.enter_context(patcher)
+            self.assertEqual(
+                llm_service.generate("test", enable_thinking=False),
+                "ok",
+            )
+            # The endpoint capability is sticky: the next call sends no controls.
+            self.assertEqual(
+                llm_service.generate("test", enable_thinking=False),
+                "ok",
+            )
+
+        self.assertEqual(len(sent), 3)
+        self.assertIs(sent[0]["enable_thinking"], False)
+        self.assertEqual(sent[0]["chat_template_kwargs"], {"enable_thinking": False})
+        for request_body in sent[1:]:
+            self.assertNotIn("enable_thinking", request_body)
+            self.assertNotIn("chat_template_kwargs", request_body)
 
 
 class TestRemoteFailureDetail(unittest.TestCase):
@@ -301,6 +617,62 @@ class TestRemoteVisionRequests(unittest.TestCase):
                 )
         self.assertTrue(schema["properties"]["beats"]["items"]["properties"]
                         ["source_event_ids"]["uniqueItems"])
+
+    def test_remote_strict_schema_accepts_optional_properties(self):
+        # TensorFold enforces additionalProperties without demanding that every
+        # optional Director field be present. OpenAI proper still requires the
+        # stricter all-properties-required form, so the relaxation is remote-only.
+        schema = {
+            "type": "object",
+            "properties": {
+                "shots": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "scene_goal": {"type": "string"},
+                            "physical_state": {
+                                "type": "object",
+                                "properties": {
+                                    "opening": {"type": "array", "items": {"type": "string"}},
+                                },
+                                "required": [],
+                                "additionalProperties": False,
+                            },
+                        },
+                        "required": ["scene_goal"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["shots"],
+            "additionalProperties": False,
+        }
+        _result, captured = self._run_request(
+            "remote", False, [], self._openai_response(False), schema,
+            remote_json_schema=True,
+        )
+        response_format = captured["json"]["response_format"]
+        self.assertTrue(response_format["json_schema"]["strict"])
+        sent = response_format["json_schema"]["schema"]
+        self.assertEqual(
+            sent["properties"]["shots"]["items"]["required"], ["scene_goal"]
+        )
+        self.assertIsNone(
+            llm_service._openai_structured_response_format(schema)
+        )
+        self.assertIsNotNone(
+            llm_service._remote_structured_response_format(schema)
+        )
+
+    def test_music_shot_schema_can_wrap_array_for_remote_grammar(self):
+        direct = _music_shot_schema(2, include_image_fields=False)
+        wrapped = _music_shot_schema(
+            2, include_image_fields=False, wrap_array=True,
+        )
+        self.assertEqual(direct["type"], "array")
+        self.assertEqual(wrapped["type"], "object")
+        self.assertEqual(wrapped["properties"]["shots"], direct)
 
     def test_remote_object_schema_stays_unconstrained_without_explicit_opt_in(self):
         schema = {

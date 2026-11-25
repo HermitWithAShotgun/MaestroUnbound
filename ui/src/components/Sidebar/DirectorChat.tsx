@@ -2,7 +2,7 @@ import { DirectorSingingControls } from './DirectorSingingControls'
 import { isModelEnabledInScope } from '../../lib/modelVisibility'
 import { DirectorMusicClipLength } from './DirectorMusicClipLength'
 import { DirectorGpuClipLimit } from './DirectorGpuClipLimit'
-import { useState, useCallback, useRef, useMemo, useEffect } from 'react'
+import { useState, useCallback, useRef, useMemo, useEffect, useLayoutEffect } from 'react'
 import { Upload, Loader2, Music, RotateCcw, Check, X, ChevronRight, ChevronDown, ImageIcon, Play, Film, Mic, Sparkles, Send, Users, FileText, ListVideo } from 'lucide-react'
 import { DEFAULT_DIRECTOR_VIDEO_MODEL, useStore, directorModelUsesFixedMediaStrength, getFamiliesForMode, getModelsForFamily, resolveResolution } from '../../stores/useStore'
 import { fetchModelOptions, getFileUrl } from '../../api/client'
@@ -2036,6 +2036,56 @@ function AdditionalRefsSection({ disabled = false }: { disabled?: boolean }) {
   )
 }
 
+function EditableLyricText({
+  value, onCommit, disabled, label, testId,
+}: {
+  value: string
+  onCommit: (next: string) => void
+  disabled?: boolean
+  label: string
+  testId: string
+}) {
+  const [draft, setDraft] = useState(value)
+  const ref = useRef<HTMLTextAreaElement>(null)
+  useEffect(() => { setDraft(value) }, [value])
+  // Mirror MusicControls' AutoGrowTextarea: soft-wrap long lyric lines and
+  // grow the field instead of hiding text behind a single-line scrollbar.
+  useLayoutEffect(() => {
+    const el = ref.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${el.scrollHeight}px`
+  }, [draft])
+
+  const commit = () => {
+    if (draft !== value) onCommit(draft)
+  }
+
+  return (
+    <textarea
+      ref={ref}
+      rows={1}
+      value={draft}
+      disabled={disabled}
+      aria-label={label}
+      data-testid={testId}
+      title="Edit lyric text — Whisper timing and speaker stay unchanged"
+      className="block w-full min-w-0 flex-1 resize-none overflow-hidden bg-transparent leading-[1.35] text-text-secondary focus:text-text-primary border-b border-transparent hover:border-border focus:border-accent-blue focus:outline-none disabled:opacity-50"
+      onChange={event => setDraft(event.target.value)}
+      onBlur={commit}
+      onKeyDown={event => {
+        if (event.key === 'Enter') {
+          event.preventDefault()
+          event.currentTarget.blur()
+        } else if (event.key === 'Escape') {
+          event.preventDefault()
+          setDraft(value)
+        }
+      }}
+    />
+  )
+}
+
 function AnalysisSummary({
   analysis, showDetails, setShowDetails, isShortFilm, isMusicVideo,
 }: {
@@ -2048,10 +2098,17 @@ function AnalysisSummary({
 }) {
   const useLyricsContext = useStore(s => s.directorUseLyricsContext)
   const setUseLyricsContext = useStore(s => s.setDirectorUseLyricsContext)
+  const setLyricText = useStore(s => s.directorSetLyricText)
   const planning = useStore(s => s.directorLoading)
+  // Keep the original array index so edits remain correct inside the
+  // section-grouped view, which filters segments for display.
+  const indexedLyrics = useMemo(
+    () => (analysis.lyrics || []).map((seg, index) => ({ seg, index })),
+    [analysis.lyrics],
+  )
   // Count unique speakers
   const speakerCount = new Set(
-    (analysis.lyrics || []).map(l => l.speaker).filter(Boolean)
+    indexedLyrics.map(({ seg }) => seg.speaker).filter(Boolean)
   ).size
 
   return (
@@ -2097,6 +2154,12 @@ function AnalysisSummary({
       {showDetails && (
         // No inner scroll — chat panel handles scrolling.
         <div className="bg-bg-tertiary rounded-lg p-2 space-y-2 text-[10px]">
+          {analysis.lyrics && analysis.lyrics.length > 0 && (
+            <p className="text-[10px] text-text-muted">
+              Click a lyric line to correct it. Whisper timings and speakers stay unchanged;
+              already-generated shot prompts and images are cleared.
+            </p>
+          )}
           <div>
             <div className="text-text-muted uppercase tracking-wider mb-1 font-medium">Sections</div>
             <div className="space-y-0.5">
@@ -2124,8 +2187,8 @@ function AnalysisSummary({
                     const nextStart = si < analysis.song_structure!.length - 1
                       ? analysis.song_structure![si + 1].start
                       : Infinity
-                    const sectionLyrics = analysis.lyrics!.filter(
-                      seg => seg.start >= section.start && seg.start < nextStart
+                    const sectionLyrics = indexedLyrics.filter(
+                      ({ seg }) => seg.start >= section.start && seg.start < nextStart
                     )
                     return (
                       <div key={si} className="mb-1.5">
@@ -2134,16 +2197,22 @@ function AnalysisSummary({
                           <span className="text-text-muted">{formatTime(section.start)}</span>
                           <span className="text-text-secondary font-medium">[{section.display_label}]</span>
                         </div>
-                        {sectionLyrics.map((seg, li) => (
-                          <div key={li} className="flex gap-2 pl-2">
+                        {sectionLyrics.map(({ seg, index }) => (
+                          <div key={index} className="flex gap-2 pl-2">
                             <span className="text-text-muted w-14 shrink-0 text-right">
                               {formatTime(seg.start)}
                             </span>
-                            <span className="text-text-secondary">
+                            <span className="flex min-w-0 flex-1 gap-1 text-text-secondary">
                               {seg.speaker && (
-                                <span className="text-accent-blue text-[9px] mr-1">[{seg.speaker}]</span>
+                                <span className="text-accent-blue text-[9px] mr-1 shrink-0">[{seg.speaker}]</span>
                               )}
-                              {seg.text}
+                              <EditableLyricText
+                                value={seg.text}
+                                onCommit={text => setLyricText(index, text)}
+                                disabled={planning}
+                                label={`Edit lyric at ${formatTime(seg.start)}`}
+                                testId={`director-lyric-${index}`}
+                              />
                             </span>
                           </div>
                         ))}
@@ -2159,11 +2228,17 @@ function AnalysisSummary({
                       <span className="text-text-muted w-16 shrink-0">
                         {formatTime(seg.start)}-{formatTime(seg.end)}
                       </span>
-                      <span className="text-text-secondary">
+                      <span className="flex min-w-0 flex-1 gap-1 text-text-secondary">
                         {seg.speaker && (
-                          <span className="text-accent-blue text-[9px] mr-1">[{seg.speaker}]</span>
+                          <span className="text-accent-blue text-[9px] mr-1 shrink-0">[{seg.speaker}]</span>
                         )}
-                        {seg.text}
+                        <EditableLyricText
+                          value={seg.text}
+                          onCommit={text => setLyricText(i, text)}
+                          disabled={planning}
+                          label={`Edit lyric at ${formatTime(seg.start)}`}
+                          testId={`director-lyric-${i}`}
+                        />
                       </span>
                     </div>
                   ))

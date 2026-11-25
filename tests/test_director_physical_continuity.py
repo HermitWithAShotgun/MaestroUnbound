@@ -323,6 +323,36 @@ class PhysicalContinuityTests(unittest.TestCase):
             for issue in physical_state_subject_issues(row)
         ))
 
+    def test_actorless_background_ledger_is_not_treated_as_a_fabricated_owner(self):
+        row = {
+            "shot_id": "silhouette-montage",
+            "subjects_on_screen": [],
+            "physical_state": physical_state(
+                [fact("silhouettes", "location", "against the backdrop")],
+            ),
+        }
+        self.assertEqual(physical_state_subject_issues(row), [])
+        self.assertEqual(validate_physical_state_sequence([row], require_state_after_first=True), [])
+
+    def test_actorless_shot_does_not_break_an_active_physical_handoff(self):
+        first = {
+            "subjects_on_screen": [{"character_id": "actor_a"}],
+            "physical_state": physical_state(
+                [fact("actor_a", "support", "seated on a platform")],
+            ),
+        }
+        background = {
+            "shot_id": "abstract-interlude",
+            "subjects_on_screen": [],
+            "scene_goal": "Silhouettes cross an abstract backdrop.",
+        }
+        self.assertEqual(
+            validate_physical_state_sequence(
+                [first, background], require_state_after_first=True,
+            ),
+            [],
+        )
+
     def test_sequence_validator_rejects_unknown_owner_without_source_relation(self):
         row = {
             "shot_id": "quiet-portrait",

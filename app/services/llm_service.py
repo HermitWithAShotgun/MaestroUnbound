@@ -64,6 +64,36 @@ _provider: str = "local"
 _remote_url: str = ""       # Base URL for remote/OpenAI-compatible servers
 _api_key: str = ""           # API key for OpenAI/Anthropic
 
+# Self-hosted OpenAI-compatible gates differ in which sampling fields they
+# accept. TensorFold's CUDA backend, for example, rejects any non-zero
+# presence/frequency penalty. Remember endpoints that explicitly reject those
+# fields so every later request to the same endpoint omits them without
+# waiting for another 400.
+_penalty_rejected_endpoints: set[str] = set()
+_PENALTY_FIELDS = ("presence_penalty", "frequency_penalty")
+_PENALTY_REJECTION_MARKERS = (
+    "presence_penalty and frequency_penalty are not supported",
+    "presence_penalty is not supported",
+    "frequency_penalty is not supported",
+)
+
+# Qwen-style OpenAI-compatible servers (TensorFold in particular) route
+# thinking controls through `chat_template_kwargs`; a bare top-level
+# `enable_thinking` is ignored. Director's JSON calls already request thinking
+# OFF, but the OpenAI allowlist used to strip both fields, so the model burned
+# its whole reply budget reasoning and returned empty/truncated JSON. Keep
+# those fields for forced-off calls, and remember endpoints that reject them.
+_thinking_control_rejected_endpoints: set[str] = set()
+_THINKING_CONTROL_FIELDS = ("enable_thinking", "chat_template_kwargs")
+_THINKING_CONTROL_UNSUPPORTED_MARKERS = (
+    "unrecognized request argument",
+    "unsupported parameter",
+    "not supported",
+    "unknown field",
+    "extra fields not permitted",
+    "additional properties are not allowed",
+)
+
 # Auto-unload idle timer
 _idle_timer: Optional[threading.Timer] = None
 _idle_timeout: float = 60.0  # seconds before auto-unload
@@ -836,14 +866,29 @@ _OPENAI_CHAT_FIELDS = frozenset({
     "seed",
     "response_format",
     "reasoning_effort",
+    # Qwen/TensorFold chat-template controls. Only forwarded when the caller
+    # explicitly asks for thinking to be OFF (see _thinking_controls_forced_off).
+    "enable_thinking",
+    "chat_template_kwargs",
     "tools",
     "tool_choice",
     "user",
 })
 
 
-def _openai_structured_response_format(json_schema: Optional[dict]) -> Optional[dict]:
-    """Build the OpenAI-compatible strict format for supported object schemas."""
+def _structured_response_format(
+    json_schema: Optional[dict],
+    *,
+    require_all_properties: bool,
+) -> Optional[dict]:
+    """Build a strict JSON Schema response format when the schema is usable.
+
+    OpenAI itself requires every property to be listed in ``required``. Other
+    OpenAI-compatible servers (TensorFold in particular) accept the same
+    ``strict`` grammar with optional properties, which lets Director keep
+    optional fields such as ``physical_state`` and ``continuity_strategy``
+    without forcing the model to invent placeholder values for them.
+    """
 
     if not isinstance(json_schema, dict) or json_schema.get("type") != "object":
         return None
@@ -860,11 +905,14 @@ def _openai_structured_response_format(json_schema: Optional[dict]) -> Optional[
                 if not isinstance(properties, dict):
                     return False
                 required = node.get("required", [])
-                if (
-                    not isinstance(required, list)
-                    or set(required) != set(properties)
-                    or node.get("additionalProperties") is not False
-                ):
+                if not isinstance(required, list):
+                    return False
+                required_set = set(required)
+                if require_all_properties:
+                    valid_required = required_set == set(properties)
+                else:
+                    valid_required = required_set.issubset(properties)
+                if not valid_required or node.get("additionalProperties") is not False:
                     return False
             return all(compatible(value) for value in node.values())
         if isinstance(node, list):
@@ -881,6 +929,158 @@ def _openai_structured_response_format(json_schema: Optional[dict]) -> Optional[
             "schema": schema,
         },
     }
+
+
+def _openai_structured_response_format(json_schema: Optional[dict]) -> Optional[dict]:
+    """Build OpenAI's strict format, where all properties must be required."""
+
+    return _structured_response_format(json_schema, require_all_properties=True)
+
+
+def _remote_structured_response_format(json_schema: Optional[dict]) -> Optional[dict]:
+    """Build a compatible strict format for self-hosted OpenAI-style servers."""
+
+    return _structured_response_format(json_schema, require_all_properties=False)
+
+
+def _endpoint_capability_key() -> str:
+    """Identify the active remote endpoint for capability caching."""
+
+    return f"{_provider}:{_server_url()}"
+
+
+def _penalties_disabled_for_endpoint() -> bool:
+    """True once this endpoint has rejected presence/frequency penalties."""
+
+    return _endpoint_capability_key() in _penalty_rejected_endpoints
+
+
+def _note_penalty_rejection(exc: Exception) -> bool:
+    """Record an explicit provider rejection of sampling penalties.
+
+    Returns True only for a 400 whose body names one of the penalty fields as
+    unsupported, so unrelated bad requests are never silently rewritten.
+    """
+
+    if _provider not in ("remote", "openai"):
+        return False
+    response = getattr(exc, "response", None)
+    if getattr(response, "status_code", None) != 400:
+        return False
+    try:
+        body = (response.text or "").lower()
+    except Exception:
+        body = ""
+    if not any(marker in body for marker in _PENALTY_REJECTION_MARKERS):
+        return False
+    endpoint = _endpoint_capability_key()
+    if endpoint not in _penalty_rejected_endpoints:
+        _penalty_rejected_endpoints.add(endpoint)
+        print(
+            f"[LLM] Endpoint {_server_url()} does not support sampling "
+            "penalties; omitting presence_penalty/frequency_penalty from "
+            "all future requests to it"
+        )
+    return True
+
+
+def _thinking_controls_forced_off(payload: dict) -> bool:
+    """True only when the caller explicitly wants thinking disabled."""
+
+    if payload.get("enable_thinking") is False:
+        return True
+    template_kwargs = payload.get("chat_template_kwargs")
+    return (
+        isinstance(template_kwargs, dict)
+        and template_kwargs.get("enable_thinking") is False
+    )
+
+
+def _thinking_controls_disabled_for_endpoint() -> bool:
+    """True once this endpoint has rejected Qwen thinking-control fields."""
+
+    return _endpoint_capability_key() in _thinking_control_rejected_endpoints
+
+
+def _note_thinking_control_rejection(exc: Exception) -> bool:
+    """Record an explicit rejection of enable_thinking/chat_template_kwargs.
+
+    Returns True only for a 400 that names one of the fields alongside an
+    unsupported/unrecognized message, so unrelated bad requests never cause
+    Maestro to silently stop sending thinking controls.
+    """
+
+    if _provider not in ("remote", "openai"):
+        return False
+    response = getattr(exc, "response", None)
+    if getattr(response, "status_code", None) != 400:
+        return False
+    try:
+        body = (response.text or "").lower()
+    except Exception:
+        body = ""
+    if not any(field in body for field in _THINKING_CONTROL_FIELDS):
+        return False
+    if not any(marker in body for marker in _THINKING_CONTROL_UNSUPPORTED_MARKERS):
+        return False
+    endpoint = _endpoint_capability_key()
+    if endpoint not in _thinking_control_rejected_endpoints:
+        _thinking_control_rejected_endpoints.add(endpoint)
+        print(
+            f"[LLM] Endpoint {_server_url()} does not support chat-template "
+            "thinking controls; omitting enable_thinking/"
+            "chat_template_kwargs from all future requests to it"
+        )
+    return True
+
+
+def _post_chat_completion(payload: dict, *, stream: bool = False):
+    """POST a chat completion, retrying once for unsupported optional fields.
+
+    Self-hosted OpenAI-compatible gates vary: TensorFold's CUDA backend
+    rejects non-zero sampling penalties, while some hosted gateways reject
+    Qwen's chat-template controls. The first failing request teaches us the
+    endpoint's capability; the retry drops only the rejected fields, and
+    `_finalize_payload` keeps them off thereafter.
+    """
+
+    prepared = _finalize_payload(payload)
+    url = f"{_server_url()}/v1/chat/completions"
+    kwargs = {
+        "json": prepared,
+        "headers": _api_headers(),
+        "timeout": (10, 600),
+        "stream": stream,
+    }
+    resp = requests.post(url, **kwargs)
+    try:
+        resp.raise_for_status()
+    except requests.exceptions.RequestException as exc:
+        drop_fields: set[str] = set()
+        if any(field in prepared for field in _PENALTY_FIELDS) and (
+            _note_penalty_rejection(exc)
+        ):
+            drop_fields.update(_PENALTY_FIELDS)
+        if any(field in prepared for field in _THINKING_CONTROL_FIELDS) and (
+            _note_thinking_control_rejection(exc)
+        ):
+            drop_fields.update(_THINKING_CONTROL_FIELDS)
+        if not drop_fields:
+            raise
+        try:
+            resp.close()
+        except Exception:
+            pass
+        prepared = {
+            key: value for key, value in prepared.items()
+            if key not in drop_fields
+        }
+        record_payload(prepared, model_id=_model_id)
+        kwargs["json"] = prepared
+        print(f"[LLM] Retrying request without {', '.join(sorted(drop_fields))}")
+        resp = requests.post(url, **kwargs)
+        resp.raise_for_status()
+    return resp
 
 
 def _finalize_payload(payload: dict) -> dict:
@@ -907,9 +1107,19 @@ def _finalize_payload(payload: dict) -> dict:
         # Google's OpenAI-compatible Gemini endpoint does not accept these
         # optional OpenAI sampler fields. Keep them for other compatible
         # endpoints, which may support the controls.
-        provider_unsupported_fields.update(
-            ("frequency_penalty", "presence_penalty")
-        )
+        provider_unsupported_fields.update(_PENALTY_FIELDS)
+    if _penalties_disabled_for_endpoint():
+        # Learned from an earlier explicit 400 (e.g. TensorFold CUDA backend).
+        provider_unsupported_fields.update(_PENALTY_FIELDS)
+    if (
+        not _thinking_controls_forced_off(payload)
+        or _thinking_controls_disabled_for_endpoint()
+    ):
+        # Only forced-off calls need to reach Qwen's chat template. Creative
+        # calls keep the old behavior: no extra fields, so thinking-enabled
+        # models still think by default. An endpoint that rejects the fields
+        # is remembered after the first 400.
+        provider_unsupported_fields.update(_THINKING_CONTROL_FIELDS)
     prepared = {
         key: value
         for key, value in payload.items()
@@ -2850,7 +3060,12 @@ def generate(
         if _provider == "local":
             payload["response_format"] = {"type": "json_object", "schema": json_schema}
         elif _provider in ("remote", "openai") and remote_json_schema:
-            response_format = _openai_structured_response_format(json_schema)
+            formatter = (
+                _remote_structured_response_format
+                if _provider == "remote"
+                else _openai_structured_response_format
+            )
+            response_format = formatter(json_schema)
             if response_format is not None:
                 payload["response_format"] = response_format
                 print(f"[LLM] Sending strict JSON Schema to provider={_provider}")
@@ -2866,15 +3081,10 @@ def generate(
         return _generate_anthropic(messages, total_tokens, max(temperature, 0.01), top_p)
 
     try:
-        resp = requests.post(
-            f"{_server_url()}/v1/chat/completions",
-            json=_finalize_payload(payload),
-            headers=_api_headers(),
-            # (connect, read): fail fast if the server socket is gone;
-            # allow a long read for actual generation.
-            timeout=(10, 600),
-        )
-        resp.raise_for_status()
+        # (connect, read): fail fast if the server socket is gone; allow a
+        # long read for actual generation. Retry-on-400 logic lives in the
+        # shared POST helper so every LLM call site gets the same behavior.
+        resp = _post_chat_completion(payload)
     except requests.exceptions.RequestException as e:
         # A dead subprocess surfaces here as a ConnectionError; translate it
         # into an actionable error naming the real cause (see the helper).
@@ -3081,7 +3291,12 @@ def generate_streaming(
         if _provider == "local":
             payload["response_format"] = {"type": "json_object", "schema": json_schema}
         elif _provider in ("remote", "openai") and remote_json_schema:
-            response_format = _openai_structured_response_format(json_schema)
+            formatter = (
+                _remote_structured_response_format
+                if _provider == "remote"
+                else _openai_structured_response_format
+            )
+            response_format = formatter(json_schema)
             if response_format is not None:
                 payload["response_format"] = response_format
                 print(f"[LLM] Sending strict JSON Schema to provider={_provider}")
@@ -3138,14 +3353,7 @@ def generate_streaming(
     final_timings = {}
     finish_reason = "unknown"
     try:
-        resp = requests.post(
-            f"{_server_url()}/v1/chat/completions",
-            json=_finalize_payload(payload),
-            headers=_api_headers(),
-            timeout=(10, 600),
-            stream=True,
-        )
-        resp.raise_for_status()
+        resp = _post_chat_completion(payload, stream=True)
 
         import json as _json_mod
         # SSE is UTF-8 regardless of Requests' text/* Latin-1 default.

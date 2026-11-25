@@ -38,6 +38,14 @@ def transition(subject_id, predicate, to_value, action):
     }
 
 
+def shot_item_schema(schema):
+    """Return the row schema from either the array or wrapped remote form."""
+
+    if schema.get("type") == "object" and "shots" in schema.get("properties", {}):
+        schema = schema["properties"]["shots"]
+    return schema["items"]
+
+
 def proposal_row(
     *, opening=(), transitions=(), continuity="continuous", strategy="continuous"
 ):
@@ -99,6 +107,39 @@ def complete_shot(prompt, *, opening=(), transitions=(), ending="Ari pauses"):
 
 
 class MusicStateProposalTests(unittest.TestCase):
+    def test_blank_scene_fields_get_inert_placeholders_instead_of_failing(self):
+        row = {
+            "scene_goal": "  ",
+            "scene_type": "",
+            "subjects_on_screen": [],
+            "environment": None,
+            "visual_style": "",
+            "lighting": "",
+            "mood": "",
+            "action_beats": [],
+            "camera_plan": {},
+            "ending_beat": "",
+            "video_prompt": "",
+            "window_prompts": [],
+            "physical_state": {
+                "opening": [fact("silhouettes", "location", "against the backdrop")],
+                "transitions": [],
+                "closing": [],
+            },
+        }
+        issue = MusicVideoPlanner._music_video_row_issue(
+            0, row, [], scene_description="", include_image_fields=False,
+        )
+        self.assertIsNone(issue)
+        self.assertEqual(row["scene_type"], "atmospheric")
+        self.assertEqual(row["camera_plan"]["framing"], "medium shot")
+        self.assertEqual(row["action_beats"], ["Continue the established visual action."])
+        self.assertTrue(row["video_prompt"].strip())
+        self.assertEqual(
+            row["physical_state"],
+            {"opening": [], "transitions": [], "closing": []},
+        )
+
     def _repair_callbacks(self, planner, clips):
         planner._uses_generated_shot_images = False
         with patch.object(
@@ -1173,7 +1214,7 @@ class MusicStateProposalTests(unittest.TestCase):
         with patch.object(planner, "_call_llm_json", return_value=[copy.deepcopy(breath)]) as generate:
             planned = callbacks["call_batch"](1, 0, [clips[0]], None)
         request = generate.call_args.kwargs
-        item_schema = request["json_schema"]["items"]
+        item_schema = shot_item_schema(request["json_schema"])
         self.assertNotIn("physical_state", item_schema["properties"])
         self.assertIn("continuity_strategy", item_schema["required"])
         self.assertNotIn("physical_state", request["system_prompt"])
@@ -1414,7 +1455,9 @@ class MusicStateProposalTests(unittest.TestCase):
                         "Keep the assigned beat intact.",
                         generate.call_args.kwargs["user_prompt"],
                     )
-                properties = generate.call_args.kwargs["json_schema"]["items"]["properties"]
+                properties = shot_item_schema(
+                    generate.call_args.kwargs["json_schema"]
+                )["properties"]
                 self.assertIn("video_prompt", properties)
                 self.assertIn("action_beats", properties)
                 self.assertNotEqual(set(properties), {"physical_state"})

@@ -123,6 +123,11 @@ ui/.maestro-build-receipt.json
 ui/.maestro-staging-*/
 ui/.maestro-build-backups-*/
 
+# Local recovery copies of hand-applied fixes. Intentionally untracked so
+# `git pull` never tries to overwrite them; copy this folder before any full
+# repository deletion or re-clone.
+/local-fixes/
+
 # Private maintainer state (the CI boundary guard also rejects force-adds).
 /.codex/
 /.agents/

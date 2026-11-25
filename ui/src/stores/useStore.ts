@@ -2539,6 +2539,8 @@ interface AppState {
   directorAudioFile: File | null
   directorAudioPath: string | null
   directorAnalysis: AudioAnalysisResult | null
+  /** Correct one recognized lyric/dialogue line without changing Whisper's timing or speaker. */
+  directorSetLyricText: (index: number, text: string) => void
   directorPlannedClips: PlannedClip[]
   /** Whether lyric meaning may influence visual scenes and story. Timing and lip-sync still use lyrics when this is off. */
   directorUseLyricsContext: boolean
@@ -12929,6 +12931,33 @@ export const useStore = create<AppState>((set, get) => ({
       if (musicProgressPoll !== null) clearInterval(musicProgressPoll)
     }
   },
+
+  directorSetLyricText: (index, text) => set(state => {
+    const analysis = state.directorAnalysis
+    const lyrics = analysis?.lyrics
+    if (!analysis || !lyrics || index < 0 || index >= lyrics.length) return {}
+    const current = lyrics[index]
+    const corrected = text.replace(/\r?\n/g, ' ').trim()
+    if (current.text === corrected) return {}
+
+    const nextLyrics = lyrics.slice()
+    nextLyrics[index] = { ...current, text: corrected }
+    // Timed clips stay valid (start/end/speaker are untouched), but any
+    // prompts or images written from the old words are now stale.
+    const pastPromptPlanning = state.directorStep === 'plan'
+      || state.directorStep === 'review'
+      || state.directorStep === 'generate_images'
+      || state.directorStep === 'plan_video'
+      || state.directorStep === 'review_video'
+    return {
+      directorAnalysis: { ...analysis, lyrics: nextLyrics },
+      directorClipPlans: [],
+      directorClipImages: [],
+      directorImageGenProgress: null,
+      directorError: null,
+      directorStep: pastPromptPlanning ? 'style' : state.directorStep,
+    }
+  }),
 
   directorSetEnergyBias: async (bias) => {
     const { directorAnalysis } = get()

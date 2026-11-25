@@ -1679,16 +1679,14 @@ def source_physical_state_issues(
     return issues
 
 
-def physical_state_subject_issues(row: Any, *, index: int = 0) -> list[str]:
-    """Reject physical-state owners that are not stable visible actor IDs."""
+def row_stable_actor_ids(row: Any) -> set[str]:
+    """Return the normalized actor IDs declared on one planning row."""
 
     if not isinstance(row, Mapping):
-        return []
-    if "subjects_on_screen" not in row:
-        return []
+        return set()
     subjects = row.get("subjects_on_screen")
     if not isinstance(subjects, list):
-        subjects = []
+        return set()
     stable_ids: set[str] = set()
     for subject in subjects:
         if not isinstance(subject, Mapping):
@@ -1696,6 +1694,32 @@ def physical_state_subject_issues(row: Any, *, index: int = 0) -> list[str]:
         identifier = subject.get("character_id") or subject.get("speaker_name")
         if isinstance(identifier, str) and identifier.strip():
             stable_ids.add(_text_key(identifier))
+    return stable_ids
+
+
+def row_is_explicitly_actorless(row: Any) -> bool:
+    """A declared but ID-less cast means physical facts have no valid owner."""
+
+    return (
+        isinstance(row, Mapping)
+        and "subjects_on_screen" in row
+        and not row_stable_actor_ids(row)
+    )
+
+
+def physical_state_subject_issues(row: Any, *, index: int = 0) -> list[str]:
+    """Reject physical-state owners that are not stable visible actor IDs."""
+
+    if not isinstance(row, Mapping):
+        return []
+    if "subjects_on_screen" not in row:
+        return []
+    stable_ids = row_stable_actor_ids(row)
+    # Background/atmospheric shots have no actor to own a physical ledger.
+    # Generic owners such as "silhouettes" are discarded upstream instead of
+    # being reported as a fabricated prop ID.
+    if not stable_ids:
+        return []
     try:
         state = normalize_physical_state(physical_state_from_row(row))
     except ValueError:
@@ -1749,6 +1773,11 @@ def validate_physical_state_sequence(
         if not isinstance(raw_row, Mapping):
             continue
         label = _state_label(raw_row, index)
+        if row_is_explicitly_actorless(raw_row):
+            # No stable on-screen actor means there is no physical handoff to
+            # validate. Skip the ledger entirely rather than rejecting a
+            # background-only shot for missing or generic owners.
+            continue
         raw_state = physical_state_from_row(raw_row)
         if raw_state is None:
             if active and require_state_after_first:

@@ -39,6 +39,7 @@ from ..physical_continuity import (
     normalize_physical_state,
     physical_transition_actions_missing_from_prompt,
     physical_state_json_schema,
+    row_is_explicitly_actorless,
     source_physical_state_issues,
     validate_physical_state_sequence,
 )
@@ -166,6 +167,68 @@ def _has_meaningful_cast_identity(subject: dict) -> bool:
         )
 
     return usable(subject.get("character_id")) or usable(subject.get("speaker_name"))
+
+
+# Inert stand-ins for decorative planner fields. They keep a usable shot when
+# the writer drops one field, without inventing cast, story, or physical facts.
+_MUSIC_ROW_TEXT_FALLBACKS = {
+    "scene_goal": "Continue the established visual story for this clip.",
+    "scene_type": "atmospheric",
+    "environment": "abstract cinematic environment",
+    "visual_style": "cinematic visual style",
+    "lighting": "natural cinematic lighting",
+    "mood": "neutral atmospheric mood",
+    "ending_beat": "The clip settles on the established visual mood.",
+    "video_prompt": "Cinematic shot preserving the established visual atmosphere.",
+    "image_source": "original",
+    "image_prompt": "Cinematic image consistent with the scene description.",
+}
+_MUSIC_H3_VIDEO_PROMPT_FALLBACK = (
+    "[Shot 1] Cinematic shot preserving the established visual atmosphere."
+)
+
+
+def _quietly_complete_music_video_row(
+    row: dict,
+    *,
+    include_image_fields: bool,
+    validate_visual_timing: bool,
+) -> None:
+    """Fill blank decorative fields so one omission cannot fail the batch.
+
+    Physical-state values never get placeholders: an actorless/background shot
+    discards its ledger instead. Real actor-owned facts remain strictly
+    validated.
+    """
+
+    if not isinstance(row, dict):
+        return
+    fallbacks = dict(_MUSIC_ROW_TEXT_FALLBACKS)
+    if validate_visual_timing:
+        fallbacks["video_prompt"] = _MUSIC_H3_VIDEO_PROMPT_FALLBACK
+    if not include_image_fields:
+        fallbacks.pop("image_source", None)
+        fallbacks.pop("image_prompt", None)
+    for field, placeholder in fallbacks.items():
+        value = row.get(field)
+        if not isinstance(value, str) or not value.strip():
+            row[field] = placeholder
+
+    camera = row.get("camera_plan")
+    if not isinstance(camera, dict):
+        row["camera_plan"] = {"framing": "medium shot"}
+    elif not isinstance(camera.get("framing"), str) or not camera["framing"].strip():
+        camera["framing"] = "medium shot"
+
+    beats = row.get("action_beats")
+    if not isinstance(beats, list) or not any(
+        isinstance(beat, str) and beat.strip() for beat in beats
+    ):
+        row["action_beats"] = ["Continue the established visual action."]
+
+    if row_is_explicitly_actorless(row) and isinstance(row.get("physical_state"), dict):
+        # Generic owners like "silhouettes" are scenery, not actor-owned facts.
+        row["physical_state"] = {"opening": [], "transitions": [], "closing": []}
 
 
 # ── Section-based visual strategy ────────────────────────────────────
@@ -439,6 +502,7 @@ def _music_shot_schema(
     require_continuity_strategy: bool = False,
     require_native_single_clip: bool = False,
     narrative_event_ids: Optional[list[str]] = None,
+    wrap_array: bool = False,
 ) -> dict:
     properties = {
         key: value
@@ -498,7 +562,7 @@ def _music_shot_schema(
             "items": {"type": "string", "enum": narrative_event_ids},
         }
         required.append("source_event_ids")
-    return {
+    shots_schema = {
         "type": "array",
         "items": {
             "type": "object",
@@ -508,6 +572,17 @@ def _music_shot_schema(
         },
         "minItems": max(1, count),
         "maxItems": max(1, count),
+    }
+    if not wrap_array:
+        return shots_schema
+    # OpenAI-compatible strict grammars need an object root. The planner's
+    # JSON parser already unwraps a `shots` key, so remote calls can use the
+    # same schema without changing the rows handed to the rest of Director.
+    return {
+        "type": "object",
+        "properties": {"shots": shots_schema},
+        "required": ["shots"],
+        "additionalProperties": False,
     }
 
 
@@ -3641,6 +3716,15 @@ class MusicVideoPlanner(BasePlanner):
                     for beat in action_beats
                 ]
 
+        # H3 has its own strict native-clip contract; leave that path untouched.
+        # The general music-video writer is the one that drops decorative fields.
+        if not validate_visual_timing:
+            _quietly_complete_music_video_row(
+                row,
+                include_image_fields=include_image_fields,
+                validate_visual_timing=validate_visual_timing,
+            )
+
         required_text = [
             "scene_goal",
             "scene_type",
@@ -4245,6 +4329,11 @@ class MusicVideoPlanner(BasePlanner):
                 "opening and closing facts must state that relation; never use "
                 "an empty ledger to omit it. Use the same stable subject_id "
                 "values throughout.\n"
+                "- Every opening[] and closing[] fact has EXACTLY three keys: "
+                "subject_id, predicate, and value. Every transition has exactly "
+                "subject_id, predicate, from_value, to_value, and action, plus "
+                "operation/event_id only when source-supported. Never add a "
+                "'state' key or any other extra key to a physical-state fact.\n"
                 "- A transition must name the visible action that changes the "
                 "fact. Keep every transition action in action_beats and make the "
                 "support/contact facts visible in video_prompt.\n"
@@ -4254,6 +4343,9 @@ class MusicVideoPlanner(BasePlanner):
                 "place/time or a discontinuous story beat, and pair it with "
                 "continuity_strategy independent. A camera or framing change "
                 "alone keeps physical continuity intact.\n"
+                "- If no actor is on screen (backgrounds, silhouettes, abstract "
+                "scenery), use empty opening/transitions/closing arrays. Never "
+                "use a scenery name such as 'silhouettes' as subject_id.\n"
                 "- Do not invent a mount, grip, support relation, or prop handoff "
                 "that the Scene Concept has not established.\n"
                 "- Treat physical_state as the blocking authority. Make "
@@ -4322,7 +4414,11 @@ scene concept explicitly calls for a style change. End each image_prompt with
         )
         physical_state_output_field = (
             '' if is_minimax_h3 else
-            '    "physical_state": {"opening": [], "transitions": [], "closing": []},\n'
+            '    "physical_state": {\n'
+            '      "opening": [{"subject_id": "<character_id>", "predicate": "grounded", "value": "grounded"}],\n'
+            '      "transitions": [{"subject_id": "<character_id>", "predicate": "location", "from_value": "stage", "to_value": "rooftop", "action": "walks to the rooftop"}],\n'
+            '      "closing": [{"subject_id": "<character_id>", "predicate": "grounded", "value": "grounded"}, {"subject_id": "<character_id>", "predicate": "location", "value": "rooftop"}]\n'
+            '    },\n'
         )
         image_workflow_notes = (
             """- image_source: "original" = user's reference photo (default). "previous" = previous scene's output for same-location continuity.
@@ -4347,7 +4443,18 @@ No visual reference was provided. Follow the Scene Concept, which may be narrati
             if is_minimax_h3 else ""
         )
 
-        system_prompt = f"""You are a music video director. Plan each clip AND write its prompts. Output ONLY the JSON array.
+        # Remote OpenAI-compatible grammars need an object root. The planner's
+        # JSON parser already unwraps `shots`, so wrapping here makes TensorFold
+        # enforce the exact physical-state fact keys instead of trusting prose.
+        wrap_shots = True
+        shot_output_description = (
+            'JSON object with one key "shots" whose value is the JSON array'
+            if wrap_shots else "JSON array"
+        )
+        shot_output_open = '{"shots": [' if wrap_shots else '['
+        shot_output_close = ']}' if wrap_shots else ']'
+
+        system_prompt = f"""You are a music video director. Plan each clip AND write its prompts. Output ONLY the {shot_output_description}.
 
 {f"You are given a REFERENCE PHOTO. Use it to identify appearance, clothing, and setting." if has_reference else ""}
 
@@ -4390,8 +4497,8 @@ MUSIC VIDEO RULES:
 
 For MiniMax H3, preserve supplied cast names exactly and emit both identity keys. For unnamed cast, use a stable semantic character_id such as lead_performer and an empty speaker_name; never use a placeholder name such as Unnamed or N/A. Subjects can be objects, animals, materials or abstract forms; do not add a person for an instrumental or abstract concept. Keep concrete support, contact, grounding, prop ownership, and location accurate in visible prose. Posture, gaze, head angle, expression, and gesture are local shot direction and may be re-established at a cut; do not invent a starting physical relation.
 
-OUTPUT — respond with ONLY a JSON array:
-[
+OUTPUT — respond with ONLY a {shot_output_description}:
+{shot_output_open}
   {{
     "scene_goal": "What this clip achieves",
     "scene_type": "performance|narrative|atmospheric",
@@ -4407,11 +4514,12 @@ OUTPUT — respond with ONLY a JSON array:
 {image_output_fields}    "video_prompt": "Energetic prompt describing the visible performance, action, sound, and camera.",
 {keyframe_output_field}    "window_prompts": []
   }}
-]
+{shot_output_close}
 
 Notes:
 {image_workflow_notes}
 - window_prompts: {"always empty ([]). Each listed H3 clip is already one native generation. Put all local action and any consecutive visual cuts in video_prompt; never add rolling windows or restart the clip's clock." if is_minimax_h3 else "empty ([]) unless the scene needs >26s continuous video."}
+{"- physical_state: replace each <character_id> placeholder with the exact character_id from subjects_on_screen, or use empty opening/transitions/closing arrays when no physical relation matters. Do not add any key beyond the three shown in a fact." if not is_minimax_h3 else ""}
 
 {scene_anchoring_rules}
 
@@ -4502,6 +4610,7 @@ Write {len(clips)} structured shot plans. Go:"""
                 4096 if kwargs.get("_preserve_short_music_reasoning") and not is_minimax_h3 else 0
             ),
             image_paths=image_paths,
+            remote_json_schema=True,
             json_schema=_music_shot_schema(
                 len(clips),
                 include_image_fields=uses_generated_images,
@@ -4514,6 +4623,7 @@ Write {len(clips)} structured shot plans. Go:"""
                         self, "_music_narrative_contract", {},
                     ).get("events", [])
                 ],
+                wrap_array=wrap_shots,
             ),
         )
         if is_minimax_h3:
