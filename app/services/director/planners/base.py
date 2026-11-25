@@ -56,6 +56,16 @@ def _remote_json_schema_rejected(error: Exception) -> bool:
         and any(marker in message for marker in rejection_markers)
     )
 
+
+def _merge_repair_reason(previous: str, current: str) -> str:
+    """Append a new planning issue without duplicating or hiding an earlier one."""
+    if not current:
+        return previous
+    if not previous or current in previous:
+        return previous or current
+    return f"{previous}; {current}"
+
+
 # Checkpoints persist creative planning across restarts.  Increment this when
 # the meaning of stored planner rows changes so a repaired runtime never
 # replays structurally valid but semantically stale outlines.
@@ -400,7 +410,13 @@ class BasePlanner(ABC):
                     prior_rows=output,
                 )
                 if validation_issue:
-                    repair_reason = validation_issue
+                    # Keep an earlier transport/setup failure visible: otherwise
+                    # a failed LLM request is masked by the resulting "0 of N
+                    # requested rows" validation issue, which wrongly suggests a
+                    # token-limit problem.
+                    repair_reason = _merge_repair_reason(
+                        repair_reason, validation_issue
+                    )
 
                 repair_offset = len(rows)
                 if repair_offset < expected:
@@ -444,7 +460,9 @@ class BasePlanner(ABC):
                             raise
                         except Exception as exc:
                             repaired = []
-                            repair_reason = f"the repair request failed ({exc})"
+                            repair_reason = _merge_repair_reason(
+                                repair_reason, f"the repair request failed ({exc})"
+                            )
                         repaired_rows, repair_issue = validated_prefix(
                             repaired,
                             global_start=repair_start,
@@ -457,10 +475,14 @@ class BasePlanner(ABC):
                             if len(rows) < expected:
                                 publish_strict_prefix(rows)
                             if len(repaired_rows) < requested:
-                                repair_reason = repair_issue
+                                repair_reason = _merge_repair_reason(
+                                    repair_reason, repair_issue
+                                )
                             break
 
-                        repair_reason = repair_issue or repair_reason
+                        repair_reason = _merge_repair_reason(
+                            repair_reason, repair_issue
+                        )
                         attempt += 1
                         if attempt >= max_repair_attempts:
                             missing_start = start + len(rows) + 1
@@ -476,6 +498,10 @@ class BasePlanner(ABC):
                                 "this clip's story order."
                                 if "music narrative" in repair_reason
                                 or "assigned source event" in repair_reason
+                                else "Reconnect the LLM writer and retry "
+                                "planning; saved clips will be reused."
+                                if "LLM not loaded" in repair_reason
+                                or "the initial request failed" in repair_reason
                                 else "Retry with a shorter or simpler scene "
                                 "description, or use a model with a larger "
                                 "output limit."

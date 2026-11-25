@@ -2524,7 +2524,7 @@ def _auto_unload(generation: int):
         if generation != _idle_generation or _active_uses:
             return
         _idle_timer = None
-        if is_loaded():
+        if is_loaded() and _provider == "local":
             print("[LLM] Auto-unloading after idle timeout")
             unload_model()
 
@@ -2743,7 +2743,18 @@ def _unload_inner():
 
 
 def unload_model() -> None:
+    """Release the local llama-server process.
+
+    Remote/OpenAI-compatible providers own no local VRAM. Image and video
+    pipelines call this between jobs to free the GPU; doing the generic teardown
+    there also cleared the configured remote model id, so later Director
+    batches failed with "LLM not loaded" before they ever reached the remote
+    endpoint. Explicitly unloading a remote model is handled separately by
+    ``unload_remote_instance``.
+    """
     with _lock:
+        if _provider in ("remote", "openai", "anthropic"):
+            return
         _unload_inner()
         print("[LLM] Model unloaded")
 

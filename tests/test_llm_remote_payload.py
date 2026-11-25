@@ -1019,5 +1019,39 @@ class TestRemoteVisionRequests(unittest.TestCase):
                         self.assertIn("vision-capable model", llm_service._stream_buffer)
 
 
+class TestGenericUnloadKeepsRemoteWriter(unittest.TestCase):
+    def test_remote_providers_survive_generic_vram_unload(self):
+        for provider in ("remote", "openai", "anthropic"):
+            with self.subTest(provider=provider):
+                with ExitStack() as stack:
+                    stack.enter_context(patch.object(llm_service, "_provider", provider))
+                    stack.enter_context(patch.object(llm_service, "_model_id", "remote-model"))
+                    stack.enter_context(patch.object(llm_service, "_process", None))
+
+                    llm_service.unload_model()
+
+                    self.assertTrue(llm_service.is_loaded())
+                    self.assertEqual(llm_service._model_id, "remote-model")
+
+    def test_local_unload_still_releases_the_writer(self):
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(llm_service, "_provider", "local"))
+            stack.enter_context(patch.object(llm_service, "_model_id", "local.gguf"))
+            stack.enter_context(patch.object(llm_service, "_process", None))
+            stack.enter_context(patch.object(llm_service, "_device", "cuda"))
+            stack.enter_context(patch.object(llm_service, "_server_port", 8080))
+            stack.enter_context(patch.object(llm_service, "_vision_available", True))
+            stack.enter_context(patch.object(llm_service, "_mtp_acceleration", True))
+            stack.enter_context(patch.object(llm_service, "_cancel_idle_timer"))
+            printed = stack.enter_context(patch("builtins.print"))
+
+            llm_service.unload_model()
+
+            self.assertFalse(llm_service.is_loaded())
+            self.assertEqual(llm_service._model_id, "")
+            self.assertEqual(llm_service._server_port, 0)
+            printed.assert_called_once_with("[LLM] Model unloaded")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1538,6 +1538,31 @@ class LongFormDirectorPlanningTests(unittest.TestCase):
         self.assertNotIn("larger output limit", message)
         self.assertEqual(checkpoints[-1]["music_video_batches"]["0"]["rows"], [valid])
 
+    def test_initial_llm_failure_is_not_hidden_by_row_count_validation(self):
+        planner = MusicVideoPlanner(llm_generate=lambda **kwargs: "[]")
+
+        def fail(*_args, **_kwargs):
+            raise RuntimeError("LLM not loaded. Call load_model() first.")
+
+        with self.assertRaises(RuntimeError) as failure:
+            planner._run_checkpointed_json_batches(
+                items=[{}],
+                batch_size=1,
+                checkpoint_key="music_video_batches",
+                stage="music_video_batch",
+                progress_label="music-video",
+                call_batch=fail,
+                repair_batch=lambda *_args: [],
+                row_validator=lambda index, row, previous: None,
+                repair_batch_size=1,
+                repair_attempts=1,
+            )
+        message = str(failure.exception)
+        self.assertIn("LLM not loaded. Call load_model() first.", message)
+        self.assertIn("0 of 1 requested rows", message)
+        self.assertIn("Reconnect the LLM writer", message)
+        self.assertNotIn("larger output limit", message)
+
     def test_music_video_failed_repair_raises_and_checkpoints_only_valid_prefix(self):
         checkpoints: list[dict] = []
         call_count = 0
