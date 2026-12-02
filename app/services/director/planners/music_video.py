@@ -48,6 +48,7 @@ from ..music_narrative import (
     build_music_narrative_contract,
     format_music_combat_context,
     format_music_narrative_context,
+    music_narrative_issue_is_advisory,
     music_narrative_row_issue,
     validate_music_narrative_allocation,
 )
@@ -3896,6 +3897,7 @@ class MusicVideoPlanner(BasePlanner):
         batch_size = 3 if is_minimax_h3 else self._LONG_FORM_BATCH_SIZE
         if not kwargs.get("_bounded_music_batch"):
             invalid_drafts: dict[int, dict] = {}
+            invalid_issues: dict[int, str] = {}
             narrative_repair_attempts: dict[int, int] = {}
             forwarded_kwargs = {
                 key: value for key, value in kwargs.items()
@@ -4211,6 +4213,7 @@ class MusicVideoPlanner(BasePlanner):
                     self._last_music_narrative_issue = issue
                     self._last_music_row_issue = issue
                     invalid_drafts[index] = copy.deepcopy(row)
+                    invalid_issues[index] = ("allocation", issue)
                     return issue
                 if (
                     source_event_ids_by_clip is not None
@@ -4229,8 +4232,10 @@ class MusicVideoPlanner(BasePlanner):
                     if issue:
                         self._last_music_narrative_issue = issue
                         invalid_drafts[index] = copy.deepcopy(row)
+                        invalid_issues[index] = ("narrative", issue)
                         self._last_music_row_issue = issue
                         return issue
+                    invalid_issues.pop(index, None)
                 self._last_music_narrative_issue = ""
                 assigned_ids = {
                     item["event_id"] for item in narrative_allocation
@@ -4270,9 +4275,39 @@ class MusicVideoPlanner(BasePlanner):
                 self._last_music_row_issue = issue or ""
                 if issue:
                     invalid_drafts[index] = copy.deepcopy(row)
+                    invalid_issues[index] = ("row", issue)
                 else:
                     invalid_drafts.pop(index, None)
+                    invalid_issues.pop(index, None)
                 return issue
+
+            def graded_music_row(index):
+                """Accept the last draft when only a coverage gap remains.
+
+                The strict validator still drives every repair round. This is the
+                final safety net after the bounded repair attempts: a row whose
+                only complaint is a paraphrased source-action gap keeps its place
+                in the timeline and is reported as an advisory note, the same way
+                the whole-song outline path reports its own gaps. Field, timing,
+                cast, and allocation faults still end the batch.
+                """
+                draft = invalid_drafts.get(index)
+                entry = invalid_issues.get(index)
+                if not isinstance(draft, dict) or not isinstance(entry, tuple):
+                    return None
+                source, issue = entry
+                if source != "narrative":
+                    return None
+                if not music_narrative_issue_is_advisory(issue):
+                    return None
+                notes = getattr(self, "_music_arc_assignment_notes", None)
+                if not isinstance(notes, list):
+                    notes = []
+                    self._music_arc_assignment_notes = notes
+                if issue not in notes:
+                    notes.append(issue)
+                return draft
+
             rows = self._run_checkpointed_json_batches(
                 items=clips,
                 batch_size=batch_size,
@@ -4284,7 +4319,16 @@ class MusicVideoPlanner(BasePlanner):
                 row_validator=validate_music_row,
                 repair_batch_size=max(1, batch_size // 2),
                 repair_attempts=2,
+                final_row_fallback=graded_music_row,
             )
+            if getattr(self, "_music_arc_assignment_notes", []):
+                # Keep the graded coverage notes with the accepted rows, so a
+                # resumed run reports the same advisories without re-planning.
+                checkpoint = copy.deepcopy(self._planning_resume_checkpoint or {})
+                checkpoint["music_arc_assignment_notes"] = copy.deepcopy(
+                    self._music_arc_assignment_notes
+                )
+                self._publish_planning_checkpoint(checkpoint)
             if getattr(self, "_music_arc", []):
                 rows = self._review_music_plan(
                     rows, clips, clip_contexts, scene_description,

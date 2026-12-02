@@ -9488,9 +9488,13 @@ def _preflight_h3_director_prompts(
         durations=durations,
         reference_manifests=reference_manifests,
     )
-    from services.director.music_narrative import music_narrative_row_issue
+    from services.director.music_narrative import (
+        music_narrative_issue_is_advisory,
+        music_narrative_row_issue,
+    )
     from services.director.music_review import music_visual_reset_issue
     from services.director.h3_dialogue import validate_final_h3_subject_bindings
+    graded_action_notes: list[str] = []
     for plan in clip_plans:
         binding_issues = validate_final_h3_subject_bindings(plan.get("video_prompt", ""))
         if binding_issues:
@@ -9511,7 +9515,12 @@ def _preflight_h3_director_prompts(
             index=narrative["index"],
         )
         if issue:
-            raise ValueError(f"Music-video story-action preflight failed: {issue}")
+            # Same graded contract as the planner: a paraphrased but visible
+            # beat keeps its shot, while a field-shape fault still stops here.
+            if music_narrative_issue_is_advisory(issue):
+                graded_action_notes.append(issue)
+            else:
+                raise ValueError(f"Music-video story-action preflight failed: {issue}")
     label = f"[Pipeline {pid}]" if pid else "[Pipeline]"
     dialogue_count = sum(
         str(plan.get("video_prompt") or "").lower().count("<d>")
@@ -9522,6 +9531,13 @@ def _preflight_h3_director_prompts(
         f"shot(s), {dialogue_count} canonical dialogue line(s), official "
         "Context-IR field order verified."
     )
+    if graded_action_notes:
+        print(
+            f"{label} H3 prompt preflight graded {len(graded_action_notes)} "
+            "source-action note(s) as advisory."
+        )
+        for note in graded_action_notes[:3]:
+            print(f"{label} Advisory: {note[:360]}")
     return clip_plans
 
 

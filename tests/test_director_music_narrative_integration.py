@@ -495,9 +495,22 @@ class MusicNarrativeIntegrationTests(unittest.TestCase):
             "source_event_ids": [self.contract["events"][0]["event_id"]],
         }}
         with patch("services.director.h3_dialogue.compile_h3_clip_plans") as compiler:
+            # A paraphrased visible action is graded as an advisory note, so the
+            # compiled plan survives the preflight.
+            self.assertEqual(
+                namespace["_preflight_h3_director_prompts"](
+                    "minimax_h3_ref2va_fused_turbo", [plan],
+                ),
+                [plan],
+            )
+            # A field-shape fault still stops the batch before GPU work.
+            structural = copy.deepcopy(plan)
+            structural["_director_music_narrative"]["source_event_ids"] = []
             with self.assertRaisesRegex(ValueError, "story-action preflight failed"):
-                namespace["_preflight_h3_director_prompts"]("minimax_h3_ref2va_fused_turbo", [plan])
-        compiler.assert_called_once()
+                namespace["_preflight_h3_director_prompts"](
+                    "minimax_h3_ref2va_fused_turbo", [structural],
+                )
+        self.assertEqual(compiler.call_count, 2)
 
 
 if __name__ == "__main__":

@@ -264,12 +264,16 @@ class BasePlanner(ABC):
         ] = None,
         repair_batch_size: Optional[int] = None,
         repair_attempts: int = 2,
+        final_row_fallback: Optional[Callable[[int], Optional[dict]]] = None,
     ) -> list[dict]:
         """Run a long structured plan in small, durable JSON batches.
 
         Callers may opt into strict row validation and bounded tail repair.
         Without a validator, the historical bounded-fallback behavior remains
         unchanged for planners that have their own recovery contracts.
+        ``final_row_fallback`` optionally grades the last rejected draft of a
+        tail row after the repair attempts are used up, so a caller with its own
+        advisory contract can keep the row instead of ending the batch.
         """
 
         source = list(items or [])
@@ -485,6 +489,18 @@ class BasePlanner(ABC):
                         )
                         attempt += 1
                         if attempt >= max_repair_attempts:
+                            graded = (
+                                final_row_fallback(start + len(rows))
+                                if callable(final_row_fallback)
+                                else None
+                            )
+                            if isinstance(graded, dict):
+                                # The caller graded this row's only complaint as a
+                                # paraphrase gap: keep it and finish the batch.
+                                rows.append(dict(graded))
+                                repair_offset = len(rows)
+                                publish_strict_prefix(rows)
+                                break
                             missing_start = start + len(rows) + 1
                             missing_end = start + expected
                             recovery = (

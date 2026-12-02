@@ -181,6 +181,16 @@ _GENERIC_ENTITY_HEADS = {
     "angle", "camera", "film", "frame", "image", "music", "prompt", "scene",
     "shot", "shots", "song", "video", "view",
 }
+# Sentence-initial directive verbs. They head a command rather than name a
+# visible entity, so they never become actor aliases.
+_DIRECTIVE_HEAD_WORDS = {
+    "combine", "establish", "let", "show", "use", "keep", "include", "add",
+    "list", "note", "follow", "maintain", "preserve", "describe", "repeat",
+    "continue", "begin", "end", "match", "sync", "open", "give", "set",
+    "place", "frame", "pan", "tilt", "zoom", "cut", "fade", "hold", "write",
+    "number", "label", "avoid", "prefer", "supply", "invent", "replace",
+    "for", "nor", "but", "yet", "so", "not", "then", "thus", "hence",
+}
 _STATIC_MODIFIER_HEADS = {
     "arms", "background", "camera", "clothes", "door", "doors", "field",
     "frame", "hair", "landscape", "lights", "lips", "mouth", "pose",
@@ -990,7 +1000,11 @@ def _entity_candidates(value: str) -> list[tuple[int, int, list[str]]]:
 
 def _aliases_from_words(words: list[str]) -> list[str]:
     cleaned = [word.strip("’'-").casefold() for word in words if word.strip("’'-")]
-    while cleaned and (cleaned[0] in _DETERMINERS or cleaned[0] in _ENTITY_STOP_WORDS):
+    while cleaned and (
+        cleaned[0] in _DETERMINERS
+        or cleaned[0] in _ENTITY_STOP_WORDS
+        or cleaned[0] in _DIRECTIVE_HEAD_WORDS
+    ):
         cleaned.pop(0)
     while cleaned and cleaned[-1] in _ENTITY_STOP_WORDS:
         cleaned.pop()
@@ -2860,6 +2874,29 @@ def music_narrative_row_issue(
     ):
         return f"clip {index + 1} assigned music narrative actions appear out of source order"
     return None
+
+
+# Only the field-shaped diagnostics end a batch. Every other diagnostic from
+# `music_narrative_row_issue` is a paraphrase-tolerant coverage gap, so it is
+# graded like the outline advisories once the repair attempts are used up.
+_STRICT_ROW_ISSUES = (
+    "music narrative row must be an object",
+    "music narrative row index must be a nonnegative integer",
+)
+_STRICT_ROW_BODY_PREFIXES = ("source_event_ids must exactly match",)
+
+
+def music_narrative_issue_is_advisory(issue: Any) -> bool:
+    """Report whether one row diagnostic is a paraphrase-tolerant gap."""
+
+    if not isinstance(issue, str) or not issue:
+        return False
+    if issue in _STRICT_ROW_ISSUES:
+        return False
+    if not issue.startswith("clip "):
+        return False
+    body = re.sub(r"^clip \d+ ", "", issue)
+    return not body.startswith(_STRICT_ROW_BODY_PREFIXES)
 
 
 def format_music_narrative_context(
