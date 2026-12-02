@@ -72,7 +72,10 @@ class TestFinalizePayload(unittest.TestCase):
         provider,
         payload,
         model_id="remote-model",
-        remote_url="",
+        # v4.3.0 resolves the endpoint capability key through
+        # _openai_compatible_server_url(), which requires a configured URL for
+        # the remote provider, so the default mirrors a real Settings value.
+        remote_url="https://remote.example.test/v1",
     ):
         llm_service._provider = provider
         llm_service._model_id = model_id
@@ -188,6 +191,9 @@ class TestRemotePenaltyCompatibility(unittest.TestCase):
     """Self-hosted gates that reject sampling penalties (e.g. TensorFold)."""
 
     ENDPOINT = "http://192.168.1.94:8888/v1"
+    # v4.3.0 normalizes the OpenAI-compatible base URL by dropping "/v1", so
+    # the remembered capability key is the normalized endpoint.
+    CAPABILITY_KEY = "remote:http://192.168.1.94:8888"
     REJECTION = (
         b'{"error":{"message":"presence_penalty and frequency_penalty are '
         b"not supported by backend 'cuda': send 0 or leave them out\"}}"
@@ -243,7 +249,7 @@ class TestRemotePenaltyCompatibility(unittest.TestCase):
         self.assertTrue(llm_service._note_penalty_rejection(rejected))
         self.assertEqual(
             llm_service._penalty_rejected_endpoints,
-            {f"remote:{self.ENDPOINT}"},
+            {self.CAPABILITY_KEY},
         )
         self.assertTrue(llm_service._note_penalty_rejection(rejected))
         self.assertEqual(len(llm_service._penalty_rejected_endpoints), 1)
@@ -358,6 +364,7 @@ class TestRemoteThinkingControlCompatibility(unittest.TestCase):
     """OpenAI-compatible gates that reject Qwen chat-template controls."""
 
     ENDPOINT = "http://192.168.1.94:8888/v1"
+    CAPABILITY_KEY = "remote:http://192.168.1.94:8888"
     REJECTION = (
         b'{"error":{"message":"Unrecognized request argument: '
         b'chat_template_kwargs"}}'
@@ -413,7 +420,7 @@ class TestRemoteThinkingControlCompatibility(unittest.TestCase):
         self.assertTrue(llm_service._note_thinking_control_rejection(rejected))
         self.assertEqual(
             llm_service._thinking_control_rejected_endpoints,
-            {f"remote:{self.ENDPOINT}"},
+            {self.CAPABILITY_KEY},
         )
 
     def test_finalizer_drops_thinking_controls_only_for_rejecting_endpoint(self):

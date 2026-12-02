@@ -36,7 +36,14 @@ class MusicPlanningBudgetTests(unittest.TestCase):
         self.assertGreaterEqual(first["max_tokens"], 7000)
         self.assertLessEqual(first["max_tokens"], 10000)
         self.assertEqual(first["thinking_budget"], 0)
-        schema = first["json_schema"]["items"]
+        # The planner grammar is either the bare shot array or, for the
+        # object-root grammars used by OpenAI-compatible servers, the same
+        # array under a single "shots" property. Both must carry the same row
+        # contract, so unwrap before checking the per-shot schema.
+        grammar = first["json_schema"]
+        if grammar.get("properties") and "shots" in grammar["properties"]:
+            grammar = grammar["properties"]["shots"]
+        schema = grammar["items"]
         self.assertNotIn("physical_state", schema["properties"])
         self.assertIn("continuity_strategy", schema["required"])
         self.assertNotIn("physical_state", first["system_prompt"])
