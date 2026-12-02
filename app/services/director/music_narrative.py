@@ -2577,7 +2577,112 @@ def _event_coverage_positions(prompt: str, event: dict[str, Any]) -> list[int]:
     generic_semantic_positions = _generic_semantic_action_positions(prompt, event)
     if literal_positions or semantic_positions or generic_semantic_positions:
         return literal_positions or semantic_positions or generic_semantic_positions
-    return _climb_equivalent_positions(prompt, event)
+    climb_positions = _climb_equivalent_positions(prompt, event)
+    if climb_positions:
+        return climb_positions
+    return _content_token_action_positions(prompt, event)
+
+
+# Grammar words that carry no visible action, so they never count toward the
+# bounded content-word check used by the last coverage tier.
+_ACTION_CONTENT_STOP_WORDS = {
+    "a", "an", "the", "and", "or", "of", "to", "in", "on", "at", "is", "are",
+    "as", "by", "for", "with", "from", "into", "onto", "over", "under",
+    "their", "they", "them", "it", "its", "his", "her", "this", "that",
+    "while", "then", "than", "be", "has", "have", "was", "were",
+}
+
+
+def _action_content_tokens(value: Any) -> list[tuple[str, int, int]]:
+    """Return (token, start, end) triples for the content words of one sentence."""
+
+    return [
+        (match.group(0), match.start(), match.end())
+        for match in re.finditer(r"[0-9a-z]+", _normal_text(value))
+        if match.group(0) not in _ACTION_CONTENT_STOP_WORDS
+    ]
+
+
+def _same_lemma(token: str, other: str) -> bool:
+    if token == other:
+        return True
+    # Bounded inflection tolerance: "gliding"/"glide", "closes"/"closing".
+    if len(token) >= 4 and other.startswith(token):
+        return True
+    return len(other) >= 4 and token.startswith(other)
+
+
+def _content_token_action_positions(prompt: str, event: dict[str, Any]) -> list[int]:
+    """Last-resort coverage tier for paraphrased outline beats.
+
+    The outline pass writes compact beats, so its wording is a paraphrase of
+    the source action instead of a copy, and the literal, semantic, and generic
+    tiers can all miss the same visible action. This tier is reached only after
+    those tiers fail, and it stays as strict as they are: every content word of
+    the source action must appear in one sentence, with only inflection-level
+    differences, next to the requested actor and target. A missing actor, a
+    wrong target, or a negated action still fails.
+    """
+
+    source_tokens = [token for token, _, _ in _action_content_tokens(event.get("text"))]
+    if not source_tokens:
+        return []
+    actor_aliases = _aliases(event, "actor_aliases")
+    normalized_actors = {_normal_text(alias) for alias in actor_aliases}
+    target_aliases = _aliases(event, "target_aliases")
+    is_boarding = str(event.get("kind") or "").casefold() == "boarding"
+    analysis_prompt = _mask_quoted_text(prompt)
+    ranges = _sentence_ranges(analysis_prompt)
+    sentences = [_normal_text(analysis_prompt[start:end]) for start, end in ranges]
+    positions: list[int] = []
+    for sentence_index, (start, end) in enumerate(ranges):
+        sentence = sentences[sentence_index]
+        pool = _action_content_tokens(sentence)
+        if not pool:
+            continue
+        matched: list[tuple[int, int, str]] = []
+        covered = True
+        for token in source_tokens:
+            hit = next(
+                ((other, item_start, item_end) for other, item_start, item_end in pool
+                 if _same_lemma(token, other)),
+                None,
+            )
+            if hit is None:
+                # Full coverage inside one sentence keeps wrong-actor and
+                # wrong-target rejects intact across the paraphrase.
+                covered = False
+                break
+            matched.append((hit[1], hit[2], hit[0]))
+        if not covered:
+            continue
+        # Anchor on the leading non-actor content word, which is the source
+        # verb for every contract event, so ordering checks compare against the
+        # same position the strict tiers use.
+        anchor = next(
+            ((item_start, item_end) for item_start, item_end, other in matched
+             if other not in normalized_actors),
+            (matched[0][0], matched[0][1]),
+        )
+        anchor_start, anchor_end = anchor
+        if _is_negated_before(sentence, anchor_start):
+            continue
+        if actor_aliases and not _semantic_actor_matches(
+            sentences, sentence_index, sentence, anchor_start, actor_aliases,
+        ):
+            continue
+        if target_aliases:
+            if is_boarding and _direct_wrong_boarding_target(
+                sentence, anchor_end, target_aliases,
+            ):
+                continue
+            neighborhood = " ".join(sentences[sentence_index:sentence_index + 2])
+            if not _contains_alias(neighborhood, target_aliases):
+                continue
+        positions.append(
+            len(_normal_text(analysis_prompt[:start] + " " + sentence[:anchor_start]))
+        )
+    return sorted(set(positions))
 
 
 _SINGER_ROLE_ALIASES = {"singer", "vocalist", "lead singer", "lead vocalist"}

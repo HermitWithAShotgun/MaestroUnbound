@@ -560,21 +560,25 @@ class MusicArcTests(unittest.TestCase):
         planner._use_lyrics_context = False
         clips = [{"start": i * 10, "end": (i + 1) * 10, "label": "verse"} for i in range(4)]
 
-        with self.assertRaisesRegex(
-            RuntimeError,
-            "focused source_event_clips repair does not match the locked visual beats",
-        ):
-            planner._plan_music_arc(clips, source_contract["source"])
-
+        # A structurally valid map now completes the plan. The per-row action
+        # diagnostics stay advisory, exactly as on the primary outline path.
+        result = planner._plan_music_arc(clips, source_contract["source"])
         self.assertEqual(len(calls), 2)
-        self.assertNotIn("music_creative_arc", planner._planning_resume_checkpoint)
-        draft = planner._planning_resume_checkpoint["music_creative_outline_draft"]
-        self.assertEqual(draft["beats"][0]["visual_beat"], beats[0]["visual_beat"])
-
-        with self.assertRaisesRegex(RuntimeError, "The visual outline was saved"):
-            planner._plan_music_arc(clips, source_contract["source"])
-        self.assertEqual(len(calls), 3)
-        self.assertIn("Repair only source_event_clips", calls[2]["prompt"])
+        self.assertIn("Repair only source_event_clips", calls[1]["prompt"])
+        self.assertEqual(
+            [row["source_event_ids"] for row in result], [[], ["M1"], ["M2"], []]
+        )
+        self.assertEqual(result[0]["visual_beat"], beats[0]["visual_beat"])
+        self.assertNotIn("music_creative_outline_draft", planner._planning_resume_checkpoint)
+        self.assertIn("music_creative_arc", planner._planning_resume_checkpoint)
+        # The uncovered beat is reported as a note instead of aborting planning.
+        self.assertTrue(
+            any("Outline action mismatch" in str(note)
+                for note in planner._music_arc_assignment_notes)
+        )
+        # The published arc is reused without another model call.
+        self.assertEqual(len(planner._plan_music_arc(clips, source_contract["source"])), 4)
+        self.assertEqual(len(calls), 2)
 
     def test_boolean_and_noninteger_event_indexes_are_rejected_before_assignment(self):
         source_contract, beats = ordered_event_arc_fixture()

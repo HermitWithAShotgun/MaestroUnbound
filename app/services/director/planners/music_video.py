@@ -2573,6 +2573,7 @@ class MusicVideoPlanner(BasePlanner):
             music_arc_action_issues, music_arc_repetition_findings,
             music_arc_reprise_reason_findings,
             ground_music_combat_arc, coerce_music_arc_rows, recover_music_arc_event_map,
+            music_arc_event_map_coverage,
         )
         cached = self._planning_resume_checkpoint.get("music_creative_arc")
         contract = self._music_narrative_contract
@@ -3237,21 +3238,21 @@ class MusicVideoPlanner(BasePlanner):
             return normalize_music_arc(outline, groups, contract)
 
         def candidate_from_event_map(locked_beats, assignments):
+            """Build the locked-beat candidate for one structurally valid map.
+
+            Only the map's own contract (exact keys, in-range indices, and
+            source order) can reject a focused repair here. The per-row action
+            diagnostics stay advisory, exactly as in the primary outline path,
+            where `expand_and_checkpoint` records the same list as notes.
+            """
             repaired_beats = [
                 {key: value for key, value in row.items() if key != "source_event_ids"}
                 for row in locked_beats
             ]
-            candidate = parse_candidate({
+            return parse_candidate({
                 "beats": repaired_beats,
                 "source_event_clips": assignments,
             })
-            action_issues = music_arc_action_issues(candidate, contract)
-            if action_issues:
-                raise ValueError(
-                    "focused source_event_clips repair does not match the locked "
-                    "visual beats: " + "; ".join(action_issues[:3])
-                )
-            return candidate
 
         if self._planning_resume_checkpoint.get("music_creative_outline_sections"):
             outline = plan_sections()
@@ -3279,19 +3280,32 @@ class MusicVideoPlanner(BasePlanner):
                     json_schema=map_schema,
                     remote_json_schema=True,
                 )
+                # Keep every structurally valid candidate map and take the one
+                # whose groups actually carry the most source actions. The
+                # focused model answer wins ties, because it is the repair that
+                # was asked for; the deterministic map only rescues a rejected
+                # or incomplete model answer.
+                maps: list[dict] = []
                 try:
-                    candidate = candidate_from_event_map(
-                        focused_map_repair.beats, parse_event_map_response(response),
-                    )
+                    maps.append(parse_event_map_response(response))
                 except ValueError as exc:
                     issue = str(exc)
-                    repaired = recover_music_arc_event_map(focused_map_repair.beats, contract)
-                    if repaired is None:
-                        break
-                    try:
-                        candidate = candidate_from_event_map(focused_map_repair.beats, repaired)
-                    except ValueError:
-                        break
+                repaired = recover_music_arc_event_map(focused_map_repair.beats, contract)
+                if repaired is not None and repaired not in maps:
+                    maps.append(repaired)
+                if not maps:
+                    break
+                chosen_map = max(
+                    maps,
+                    key=lambda mapping: music_arc_event_map_coverage(
+                        focused_map_repair.beats, contract, mapping,
+                    ),
+                )
+                try:
+                    candidate = candidate_from_event_map(focused_map_repair.beats, chosen_map)
+                except ValueError as exc:
+                    issue = str(exc)
+                    break
                 return expand_and_checkpoint(candidate, quality_notes_for(candidate))
 
             self._emit_planning_progress(message="Planning progression across the whole song...",

@@ -724,12 +724,21 @@ def music_arc_action_issues(rows: Any, contract: Any) -> list[str]:
 
 
 def recover_music_arc_event_map(rows: list[dict], contract: dict) -> dict[str, int] | None:
-    """Reconstruct a broken event map from actions that already appear in the beats."""
+    """Reconstruct a broken event map from actions that already appear in the beats.
+
+    Events without a strict literal match still keep the ordered shape of the
+    map: the compact outline pass paraphrases its beats, so a missing literal
+    match is not evidence that the group is wrong. Those events are placed
+    between their neighbouring matches instead of aborting the reconstruction.
+    """
     from .music_narrative import music_narrative_row_issue
 
+    events = [event for event in contract.get("events", []) if isinstance(event, dict)]
+    if not events:
+        return None
     assignments: dict[str, int] = {}
     row_index = 0
-    for event in contract.get("events", []):
+    for event in events:
         event_id = event["event_id"]
         for row in rows[row_index:]:
             index = row["clip_index"]
@@ -741,9 +750,61 @@ def recover_music_arc_event_map(rows: list[dict], contract: dict) -> dict[str, i
                 assignments[event_id] = index
                 row_index = index
                 break
-        else:
-            return None
+    if not assignments:
+        return None
+
+    # Spread every gap in source order between its neighbouring matches so the
+    # filled map stays nondecreasing, exactly like a validated event map.
+    ordered_ids = [event["event_id"] for event in events]
+    last_index = 0
+    position = 0
+    while position < len(ordered_ids):
+        if ordered_ids[position] in assignments:
+            last_index = assignments[ordered_ids[position]]
+            position += 1
+            continue
+        end = position
+        while end < len(ordered_ids) and ordered_ids[end] not in assignments:
+            end += 1
+        upper = assignments[ordered_ids[end]] if end < len(ordered_ids) else last_index
+        gap = end - position
+        for offset, event_id in enumerate(ordered_ids[position:end], start=1):
+            assignments[event_id] = max(
+                last_index,
+                min(upper, last_index + round(offset * (upper - last_index) / (gap + 1))),
+            )
+        last_index = upper
+        position = end
     return assignments
+
+
+def music_arc_event_map_coverage(rows: Any, contract: Any, assignments: Any) -> int:
+    """Count events whose assigned group visibly performs the source action."""
+
+    from .music_narrative import music_narrative_row_issue
+
+    if not _is_sequence(rows) or not isinstance(assignments, dict):
+        return 0
+    by_index = {
+        row["clip_index"]: row for row in rows
+        if isinstance(row, Mapping) and isinstance(row.get("clip_index"), int)
+    }
+    covered = 0
+    for event in (contract.get("events", []) if isinstance(contract, Mapping) else []):
+        if not isinstance(event, dict):
+            continue
+        event_id = event.get("event_id")
+        index = assignments.get(event_id)
+        row = by_index.get(index)
+        if row is None:
+            continue
+        single = {"video_prompt": row.get("visual_beat", ""), "source_event_ids": [event_id]}
+        if music_narrative_row_issue(
+            single, contract={"events": [event]},
+            allocation=[{"event_id": event_id, "clip_index": index}], index=index,
+        ) is None:
+            covered += 1
+    return covered
 
 
 def ground_music_combat_arc(rows: Any, contract: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
