@@ -1,3 +1,7 @@
+Experimental fork of https://github.com/Blizaine/Maestro - trying to make it work better with local AI / Tensorfold and making the director less retarded and finicky...  feel free to use, but this is mainly a private project optimized for my local setup (Laptop with 64GB RAM and 5090 mobile, LLM running on DGX Spark on the local network)
+
+Readme of the original project below: 
+
 # Maestro
 
 A one-click local AI **creative studio, director, and video editor** for creators. Maestro combines a modern interface with powerful image, video, and audio generation, an LLM-directed production workflow, and a non-destructive multi-track editor. Optimized for LTX-2.5, MiniMax H3, and the latest local creative models and LoRAs.
