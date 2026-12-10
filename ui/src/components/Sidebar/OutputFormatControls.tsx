@@ -22,6 +22,7 @@ export function OutputFormatControls() {
   const mode = useStore(s => s.generationMode)
   const editMode = useStore(s => s.editSubMode)
   const workflow = useStore(s => s.studioVideoWorkflow)
+  const imageWorkflow = useStore(s => s.studioImageWorkflow)
   const options = useStore(s => s.modelOptions)
   const preset = useStore(s => s.resolutionPreset)
   const ratio = useStore(s => s.aspectRatio)
@@ -33,9 +34,10 @@ export function OutputFormatControls() {
   const fishAuto = fishSpeech && options?.speech_auto_duration && duration === 0
   const fixedDuration = mode === 'video' && options?.video_length_locked
     ? options.video_length_locked / options.fps : null
-  const resolutionLabel = options?.fixed_resolution_presets
-    ? options.resolution_presets?.[preset]?.label || preset
-    : preset === 'auto' ? 'Auto' : preset
+  const presetLabel = mode === 'image' || options?.fixed_resolution_presets
+    ? options?.resolution_presets?.[preset]?.label
+    : undefined
+  const resolutionLabel = presetLabel ?? (preset === 'auto' ? 'Auto' : preset)
   const durationLabel = fixedDuration != null ? formatDuration(fixedDuration, true)
     : fishSpeech ? fishAuto ? 'Auto' : `Max ${formatDuration(duration, true)}`
     : `${durationMode === 'auto' ? 'Auto · ' : ''}${formatDuration(duration, true)}`
@@ -47,6 +49,12 @@ export function OutputFormatControls() {
   const canResolve = mode !== 'audio' && !options?.hide_resolution_presets
   const toggle = (panel: 'resolution' | 'aspect' | 'duration') => setExpanded(value => value === panel ? null : panel)
   const chip = 'studio-setting-chip'
+  if (mode === 'image' && imageWorkflow === 'image_edit') {
+    return <span className={`${chip} border-border bg-bg-tertiary text-text-secondary`}
+      title="Output matches the source image dimensions">
+      <Monitor size={13} className="studio-setting-icon" />Source size
+    </span>
+  }
   return (
     <>
         {canResolve && <button ref={setResolutionAnchor} type="button" aria-label={`Resolution: ${resolutionLabel}`} aria-expanded={expanded === 'resolution'} aria-haspopup="menu"

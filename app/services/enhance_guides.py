@@ -22,6 +22,7 @@ _ARCHITECTURE_MAP = {
     "ming_image_0_2_design": "ming_image_design.md",
     # Ideogram 4 uses its own structured caption schema, unrelated to Ming JSON.
     "ideogram4": "ideogram4.md",
+    "ideogram46": ("ideogram46_edit.md", "ideogram46_generate.md"),
     "sensenova_u1": "sensenova_u1_6_image.md",
 
     # MiniMax H3 joint audio-video models
@@ -168,6 +169,22 @@ def moss_image_enhancement_kind(model_type: str, generation_mode: str = "image")
 
 def is_minimax_h3_image_model(model_type: str) -> bool:
     return str(model_type or "").strip().lower().startswith("h3_image")
+
+
+def is_ideogram4_image_model(model_type: str) -> bool:
+    name = str(model_type or "").strip().lower()
+    if name.startswith("ideogram46"):
+        return False
+    if name.startswith("ideogram4"):
+        return True
+    architecture = str(_registered_model_def(model_type).get("architecture") or "").lower()
+    return architecture.startswith("ideogram4") and not architecture.startswith("ideogram46")
+
+
+def is_ideogram46_image_model(model_type: str) -> bool:
+    return str(model_type or "").strip().lower().startswith("ideogram46") or str(
+        _registered_model_def(model_type).get("architecture") or ""
+    ).lower().startswith("ideogram46")
 
 
 def is_ming_image_design_model(model_type: str) -> bool:

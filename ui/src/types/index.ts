@@ -66,6 +66,7 @@ export interface ModelDef {
   supports_image_edit?: boolean
   /** Uses concise natural-language edit instructions with ordered references. */
   supports_instruction_image_edit?: boolean
+  supports_image_edit_workspace?: boolean
   requires_image_reference?: boolean
   supports_image_inpaint?: boolean
   supports_image_outpaint?: boolean
@@ -1106,6 +1107,7 @@ export type StudioVideoCreateRoute = 'auto' | StudioVideoEffectiveCreateRoute
 /** User-facing Studio Image workflow. */
 export type StudioImageWorkflow =
   | 'generate'
+  | 'image_edit'
   | 'inpaint'
   | 'outpaint'
   | 'upscale'
@@ -1844,6 +1846,7 @@ export interface CivitAIModelVersion {
   images: CivitAIImage[]
   description?: string
   localArch?: string | null
+  adapterTargets?: { architecture: string; model_type?: string; name: string }[]
   /** Version release date from CivitAI — persisted into the download
    *  sidecar so My LoRAs can sort by newest release. */
   publishedAt?: string
@@ -1891,6 +1894,10 @@ export interface CivitAIDownload {
   model_type?: string | null
   model_types?: string[]
   source_filename?: string | null
+  source_model_id?: number | null
+  source_version_id?: number | null
+  adapter_architecture?: string | null
+  music_style_id?: string | null
   message?: string
   // Non-fatal warnings raised after the download finished — most
   // commonly the architecture-mismatch warning when a Klein-4B-trained
@@ -1981,6 +1988,11 @@ export interface LlmStatus {
   device: string | null
   provider: string
   mtp_acceleration?: boolean
+  runtime?: 'wangp'
+  quantization?: string
+  context_tokens?: number
+  speculative_decoding?: 'off' | 'mtp' | 'dflash2'
+  fast_cpu_experts?: boolean
 }
 
 /** Live hardware telemetry for the sidebar status indicators.
@@ -2009,6 +2021,7 @@ export interface LlmModelOption {
   label: string
   size_hint: string
   supports_mtp?: boolean
+  cuda_only?: boolean
 }
 
 export interface AudioBeat {
