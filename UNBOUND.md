@@ -4,21 +4,23 @@ Private fork of [Blizaine/Maestro](https://github.com/Blizaine/Maestro) for Herm
 
 `main` contains upstream history, so `git merge upstream/main` stays an ordinary merge. Local work lands on top of that history. Do not rebase or squash an upstream merge.
 
-## Upstream sync — v4.5.1
+## Upstream sync — v4.6.0
 
-This fork is synced to Maestro **v4.5.1**, upstream `main` tip `cd625b5` ("clean up release notes from README"). That is an ordinary merge of `upstream/main` (remote `origin`), picking up v4.3.1 (`a1b1524`), v4.4.0 (`aea718b`), v4.5.0 (`336a1cd`), and v4.5.1 (`e706e70`) on top of the Dec 2 fork commits. `VERSION` is `4.5.1`. `LICENSE` and `app/LICENSE.txt` were left as upstream has them.
+This fork is synced to Maestro **v4.6.0**, upstream `main` tip `e045e83` ("Release Maestro v4.6.0"). That is an ordinary merge of `upstream/main` (remote `origin`), picking up the Dev preview (`5942077`), isolated test fixtures (`25bd9ba`), the Dev fixes (`fc07dd2`), and the release (`e045e83`) on top of the v4.5.1 sync. `VERSION` is `4.6.0`. `LICENSE` and `app/LICENSE.txt` were left as upstream has them.
 
-The merge auto-merged with zero conflicts: upstream's changes (Qwen4-35B local worker, Ideogram 4.6 image model and studio image-edit UI, H3 speaker fixes, web media import) touch different regions from every local patch. `planner_revision` resolves to upstream's 31, which also invalidates stale planning caches for the local graded-planner behaviour change.
+The merge auto-merged with zero conflicts, including `_finalize_payload` where both sides edit. v4.6.0 adds experimental ACE Music V1 Flash (local vocals/instrumentals, Windows x64 + NVIDIA), Ideogram 4.6 Dev INT8, opt-in CodecOPSD compression for H3 Full References, storage-deletion previews, and a `model_architecture()` helper that routes imported Civitai H3 checkpoints by architecture instead of model-id prefix. `planner_revision` stays 31.
 
-v4.3.1 through v4.5.1 do not fix the same problems as the Dec 2 fork commits below. The remote allowlist still strips `enable_thinking`/`chat_template_kwargs` and has no penalty-rejection memory, `unload_model()` is still unconditional, and `music_arc.py` plus the advisory contract are untouched. No local patch was dropped.
+v4.6.0 does not fix the same problems as the Dec 2 fork commits below. The remote allowlist still strips `enable_thinking`/`chat_template_kwargs` and has no penalty-rejection memory, `unload_model()` is still unconditional, and `music_arc.py` plus the advisory contract are untouched. No local patch was dropped.
 
-Verified after the merge: 222 merge-sensitive tests OK; full unittest suite 6093 tests with only the 67 pytest-loader errors (pytest absent from `env-rtx50`, same pattern as CI's separate pytest job) and one pre-existing ffmpeg failure that fails identically on the pre-merge baseline; UI lint and production build OK; all merged modules import.
+One upstream change is complementary rather than overlapping: `_event_action_signature()` in `music_narrative_row_issue()` stops *exact* repeated source actions from counting as "performed early", which pairs with the local paraphrase-acceptance tier (upstream: identical repeats across clips; local: reworded beats). Both stay.
 
-The earlier v4.3.1 sync (`e2e49cd`, PR #16) is still in this history; its notes remain accurate for that step.
+Verified after the merge: 284 merge-sensitive tests OK; full unittest suite 6165 tests with only the 75 pytest-loader errors (pytest absent from `env-rtx50`, same pattern as CI's separate pytest job) and the one pre-existing ffmpeg failure in an area v4.6.0 does not touch; UI lint and production build OK; merged modules import and `generate()` accepts `image_paths` for the new `describe_image()`.
+
+The earlier v4.3.1 (`e2e49cd`, PR #16) and v4.5.1 (`feab7a1`) syncs are still in this history; their notes remain accurate for those steps.
 
 ## Local patches on this branch
 
-These are the commits on `main` after `ddf6932`. None of them is behind an environment switch. v4.3.1 through v4.5.1 did not replace any of them.
+These are the commits on `main` after `ddf6932`. None of them is behind an environment switch. v4.3.1 through v4.6.0 did not replace any of them.
 
 ### TensorFold / remote payload (`884a21d`)
 
@@ -60,7 +62,7 @@ Remote capability keys use the normalized OpenAI-compatible base URL (`/v1` drop
 
 ## Older `_lah_` patches are not on this branch
 
-The `_lah_` / `_LAH_` helpers and their environment switches are not in this tree. They last lived on `backup-before-maestro-patches` (`45bb049`, the v4.1.1 Unbound fork). That history shares `ae94a2d` ("Release Maestro v4.1.1 with H3 Image VRAM fix") with current `main` and was not merged forward when `main` followed upstream through v4.2.0, v4.3.0, and v4.4.0–v4.5.1. Neither the v4.3.1 merge nor the v4.5.1 merge deleted them, and neither brought them back. Neither v4.3.1 nor v4.4.0–v4.5.1 implement those switches, so none was dropped because upstream now fixes the same problem.
+The `_lah_` / `_LAH_` helpers and their environment switches are not in this tree. They last lived on `backup-before-maestro-patches` (`45bb049`, the v4.1.1 Unbound fork). That history shares `ae94a2d` ("Release Maestro v4.1.1 with H3 Image VRAM fix") with current `main` and was not merged forward when `main` followed upstream through v4.2.0, v4.3.0, and v4.4.0–v4.6.0. Neither the v4.3.1, v4.5.1, nor v4.6.0 merge deleted them, and none brought them back. None of those upstream versions implement those switches, so none was dropped because upstream now fixes the same problem.
 
 Not present here:
 
